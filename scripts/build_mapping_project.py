@@ -80,6 +80,14 @@ UNIT_COLOURS = {
 # doline type classes (docs/mapping_protocol.md), dropdown in point + polygon layer
 TYPES = ["sinkhole - funnel", "sinkhole - bowl", "sinkhole - elongated", "cave",
          "multi-sinkhole", "unclear"]  # fmt: skip
+# mapping confidence 1-5 (T. Ullmann, meeting 2026-11-25), label shown -> value stored
+CONFIDENCE = {
+    "5 certain: clear in LiDAR and image, or field-confirmed": 5,
+    "4 likely: clear in LiDAR and image": 4,
+    "3 probable: clear in one source, ambiguous in the other": 3,
+    "2 possible: weak signal, rim partly unclear": 2,
+    "1 doubtful: candidate only (e.g. shadow, shallow hollow)": 1,
+}
 MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "n.a."]}
 # one filtered, editable layer per epoch of the same polygon file
 EPOCH_LAYERS = {"Okt 2024": "2024-10-25", "Jun 2025": "2025-06-04",
@@ -386,8 +394,8 @@ def setup_depressions(layer) -> None:
 
 
 def setup_type_dropdowns(project: QgsProject) -> None:
-    """Value-map dropdown for `type` on every layer backed by the point/polygon files."""
-    sources = (str(POINTS).replace("\\", "/").lower(), str(POLYGONS).replace("\\", "/").lower())
+    """Value-map dropdowns on every layer backed by the point/polygon/opening files."""
+    sources = tuple(str(f).replace("\\", "/").lower() for f in (POINTS, POLYGONS, OPENINGS))
     for layer in project.mapLayers().values():
         src = layer.source().replace("\\", "/").lower()
         if layer.type() != 0 or not src.startswith(sources):
@@ -398,6 +406,11 @@ def setup_type_dropdowns(project: QgsProject) -> None:
                 layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup(
                     "ValueMap", {"map": [{v: v} for v in values]},
                 ))  # fmt: skip
+        idx = layer.fields().indexOf("confidence")
+        if idx >= 0:
+            layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup(
+                "ValueMap", {"map": [{k: v} for k, v in CONFIDENCE.items()]},
+            ))  # fmt: skip
 
 
 def main() -> None:

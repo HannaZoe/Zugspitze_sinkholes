@@ -83,9 +83,13 @@ UNIT_COLOURS = {
     "Murablagerung, pleistozän bis holozän": "230,200,90",
 }
 # doline type classes (docs/mapping_protocol.md), dropdown in point + polygon layer
-TYPES = ["sinkhole - funnel", "sinkhole - bowl", "sinkhole - elongated", "cave",
-         "multi-sinkhole", "unclear"]  # fmt: skip
-# mapping confidence 1-5 (T. Ullmann, meeting 2026-11-25), label shown -> value stored
+# type while mapping: only cave yes/no (2026-12-06); everything else is classified
+# later from the mapped data. The former labels are kept in the hidden type_old.
+CAVE = {"CheckedState": "cave", "UncheckedState": "no cave"}
+YES_NO = {"CheckedState": "yes", "UncheckedState": "no"}
+SOURCES = ["UAV RGB + LiDAR hillshade", "UAV RGB (Mavic 3M)", "UAV RGB", "DOP20", "field"]
+# not filled while mapping: kept in the files, hidden in the forms
+HIDDEN = ["fid", "genesis", "type_old", "type_basis", "year"]
 # confidence 1-3 (1 = best). Points: is it a sinkhole at all? Rims/openings: how
 # well is the extent (outline) known?
 CONFIDENCE_POINTS = {
@@ -102,9 +106,6 @@ MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "
 # one filtered, editable layer per epoch of the same polygon file
 EPOCH_LAYERS = {"Okt 2024": "2024-10-25", "Jun 2025": "2025-06-04",
                 "Aug 2025 (Referenz)": "2025-08-20", "Aug 2026": "2026-08-27"}  # fmt: skip
-# interpreted origin, after Gutierrez et al. (2008); no caprock on the plateau
-GENESIS = ["solution", "cover collapse", "cover suffosion", "cover sagging",
-           "bedrock collapse", "unclear"]  # fmt: skip
 # LfU Bayern digital geological map 1:25,000 (WMS, CC BY 4.0): "wms:<layer>" paths
 DGK25 = "https://www.lfu.bayern.de/gdi/wms/geologie/dgk25?"
 WMS_OPACITY = {"geoleinheit_dgk25": 0.45, "dgk25_raster": 0.6}
@@ -461,25 +462,39 @@ def setup_depressions(layer) -> None:
 
 
 def setup_type_dropdowns(project: QgsProject) -> None:
-    """Value-map dropdowns on every layer backed by the point/polygon/opening files."""
+    """Every field of the point/polygon/opening layers as a checkbox or dropdown.
+
+    Only id (auto) and notes stay free text; fields not filled while mapping
+    are hidden."""
     sources = tuple(str(f).replace("\\", "/").lower() for f in (POINTS, POLYGONS, OPENINGS))
+    epochs = UAV_EPOCHS + DOP_EPOCHS
+
+    def value_map(values):
+        items = values.items() if isinstance(values, dict) else ((v, v) for v in values)
+        return QgsEditorWidgetSetup("ValueMap", {"map": [{k: v} for k, v in items]})
+
     for layer in project.mapLayers().values():
         src = layer.source().replace("\\", "/").lower()
         if layer.type() != 0 or not src.startswith(sources):
             continue
-        for field, values in (("type", TYPES), ("genesis", GENESIS), *MULTI_EPOCH.items()):
+        is_point = src.startswith(sources[0])
+        widgets = {
+            "type": QgsEditorWidgetSetup("CheckBox", CAVE),
+            "water_filled": QgsEditorWidgetSetup("CheckBox", YES_NO),
+            "epoch": value_map(epochs),
+            "source": value_map(SOURCES),
+            "confidence": value_map(CONFIDENCE_POINTS if is_point else CONFIDENCE_EXTENT),
+            **{k: value_map(v) for k, v in MULTI_EPOCH.items()},
+            **{k: QgsEditorWidgetSetup("Hidden", {}) for k in HIDDEN},
+        }
+        for field, widget in widgets.items():
             idx = layer.fields().indexOf(field)
             if idx >= 0:
-                layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup(
-                    "ValueMap", {"map": [{v: v} for v in values]},
-                ))  # fmt: skip
-        idx = layer.fields().indexOf("confidence")
-        is_point = src.startswith(sources[0])
-        conf = CONFIDENCE_POINTS if is_point else CONFIDENCE_EXTENT
-        if idx >= 0:
-            layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup(
-                "ValueMap", {"map": [{k: v} for k, v in conf.items()]},
-            ))  # fmt: skip
+                layer.setEditorWidgetSetup(idx, widget)
+        for field, expr in [("type", "'no cave'"), ("water_filled", "'no'")]:
+            idx = layer.fields().indexOf(field)
+            if idx >= 0 and not layer.defaultValueDefinition(idx).expression():
+                layer.setDefaultValueDefinition(idx, QgsDefaultValue(expr))
 
 
 def main() -> None:

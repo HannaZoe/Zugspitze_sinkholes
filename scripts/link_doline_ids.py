@@ -32,8 +32,7 @@ POINTS = ROOT / "data" / "manual" / "sinkhole_points.gpkg"
 POLYGONS = ROOT / "data" / "manual" / "sinkhole_polygons.gpkg"
 NEAREST_M = 3.0
 DEFAULT_EPOCH, DEFAULT_SOURCE = "2025-08-20", "UAV RGB + LiDAR hillshade"
-TYPES = {"sinkhole - funnel", "sinkhole - bowl", "sinkhole - elongated", "cave",
-         "multi-sinkhole", "unclear"}  # fmt: skip
+TYPES = {"cave", "no cave"}  # type is only cave yes/no since 2026-12-06
 EPOCH = {None: DEFAULT_EPOCH, "": DEFAULT_EPOCH, "08.2025": "2025-08-20",
          "08.2026": "2026-08-27", "2003": "2003-09-04"}  # fmt: skip
 SOURCE_BY_EPOCH = {"2003-09-04": "DOP20", "2026-08-27": "UAV RGB (Mavic 3M)"}

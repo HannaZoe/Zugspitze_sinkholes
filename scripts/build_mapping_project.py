@@ -59,8 +59,13 @@ POINTS = ROOT / "data" / "manual" / "sinkhole_points.gpkg"
 POINT_LAYER = "Dolinen-Punkte (zu setzen)"
 OPENINGS = ROOT / "data" / "manual" / "sinkhole_openings.gpkg"
 OPENING_LAYER = "Oeffnungen (alle Epochen)"
+GRID = ROOT / "data" / "manual" / "mapping_grid.gpkg"  # scripts/make_mapping_grid.py
+GRID_LAYER = "Suchraster 100 m (done abhaken)"
+DROPPED_LAYERS = ["DOP 2003-09-04"]  # epoch dropped 2026-12-06
+LIDAR_SOURCE = "UAV RGB + LiDAR hillshade"
+EPOCH_SOURCE = {"2026-08-27": "UAV RGB (Mavic 3M)"}  # rim source per epoch, else LIDAR_SOURCE
 UAV_EPOCHS = ["2024-10-25", "2025-06-04", "2025-08-20", "2026-08-27"]
-DOP_EPOCHS = ["2003-09-04", "2006-07-02", "2009-09-01", "2012-07-27", "2015-07-01",
+DOP_EPOCHS = ["2006-07-02", "2009-09-01", "2012-07-27", "2015-07-01",
               "2018-09-11", "2020-07-08", "2022-06-12", "2024-07-30"]  # fmt: skip
 DEPR = ROOT / "data" / "processed" / "depressions"
 REVIEW = ROOT / "data" / "processed" / "mapping_review.gpkg"
@@ -131,6 +136,7 @@ REVIEW_POINTS = {
 # (group, [(layer name, path, visible)]), top of the legend first
 GROUPS = [
     ("Kartierung", [
+        (GRID_LAYER, f"{GRID}|layername=grid", True),
         (POINT_LAYER, f"{POINTS}|layername=sinkhole_points", True),
         ("Dolinen-Polygone (zu digitalisieren)", f"{POLYGONS}|layername=sinkholes", True),
         (OPENING_LAYER, f"{OPENINGS}|layername=openings", True),
@@ -201,7 +207,7 @@ GROUPS = [
     ("Historische DOP20", [
         (f"DOP {d}", CO / f"bavaria_dop20_{d}.tif", False)
         for d in ["2024-07-30", "2022-06-12", "2020-07-08", "2018-09-11", "2015-07-01",
-                  "2012-07-27", "2009-09-01", "2006-07-02", "2003-09-04"]
+                  "2012-07-27", "2009-09-01", "2006-07-02"]
     ]),
     ("Hilfslayer", [
         ("LoD95 Jun -> Aug 2025 [m]",
@@ -287,6 +293,62 @@ def setup_openings(layer: QgsVectorLayer) -> None:
     layer.setDefaultValueDefinition(
         f("source"), QgsDefaultValue(f"if(\"epoch\" IN ({uav}), 'UAV RGB', 'DOP20')", True)
     )
+
+
+def setup_grid(layer: QgsVectorLayer) -> None:
+    """Outline cells labelled with their number; ticked cells (done = 1) greyed out."""
+    from qgis.core import QgsRuleBasedRenderer
+
+    todo = QgsFillSymbol.createSimple(
+        {"color": "0,0,0,0", "outline_color": "0,90,255", "outline_width": "0.5"}
+    )
+    done = QgsFillSymbol.createSimple(
+        {"color": "120,120,120,110", "outline_color": "0,90,255", "outline_width": "0.3"}
+    )
+    root = QgsRuleBasedRenderer.Rule(None)
+    for sym, expr, lab in [(done, '"done" = 1', "done"), (todo, 'coalesce("done", 0) = 0', "open")]:
+        root.appendChild(QgsRuleBasedRenderer.Rule(sym, 0, 0, expr, lab))
+    layer.setRenderer(QgsRuleBasedRenderer(root))
+    label = QgsPalLayerSettings()
+    label.fieldName = "cell"
+    fmt = label.format()
+    fmt.setColor(QColor(0, 90, 255))
+    fmt.setSize(14)
+    label.setFormat(fmt)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(label))
+    layer.setLabelsEnabled(True)
+    layer.setEditorWidgetSetup(layer.fields().indexOf("done"), QgsEditorWidgetSetup(
+        "CheckBox", {"CheckedState": "1", "UncheckedState": "0"}))  # fmt: skip
+
+
+def setup_defaults(project: QgsProject) -> None:
+    """Default values on every run, so new features land in the right epoch.
+
+    A feature drawn in a per-epoch layer without its epoch would drop out of the
+    layer's filter on saving. Points: Aug 2025. Per-epoch rims: their epoch,
+    year, source and the id of the nearest doline point (20 m). Openings: epoch
+    dropdown without the dropped DOP 2003."""
+    near_id = "array_first(overlay_nearest('Dolinen-Punkte', \"id\", limit:=1, max_distance:=20))"
+    for layer in project.mapLayers().values():
+        if layer.type() != 0:
+            continue
+        src = layer.source().replace("\\", "/").lower()
+        f = layer.fields().indexOf
+        values = {}
+        if src.startswith(str(POINTS).replace("\\", "/").lower()):
+            values = {"epoch": "'2025-08-20'", "year": "2025", "source": f"'{LIDAR_SOURCE}'"}
+        elif src.startswith(str(POLYGONS).replace("\\", "/").lower()):
+            ep = next((e for e in UAV_EPOCHS if e in layer.subsetString()), None)
+            if ep:
+                source = EPOCH_SOURCE.get(ep, LIDAR_SOURCE)
+                values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'"}
+                values["id"] = near_id
+        elif layer.name() == OPENING_LAYER:
+            layer.setEditorWidgetSetup(f("epoch"), QgsEditorWidgetSetup(
+                "ValueMap", {"map": [{e: e} for e in UAV_EPOCHS + DOP_EPOCHS]}))  # fmt: skip
+        for field, expr in values.items():
+            if f(field) >= 0:
+                layer.setDefaultValueDefinition(f(field), QgsDefaultValue(expr))
 
 
 def setup_slope(layer: QgsRasterLayer) -> None:
@@ -480,6 +542,8 @@ def main() -> None:
                 setup_units(layer)
             if name == FAULTS_LAYER:
                 setup_faults(layer)
+            if name == GRID_LAYER:
+                setup_grid(layer)
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)
@@ -493,7 +557,12 @@ def main() -> None:
             "Polygone pro Epoche",
         ):
             group.setExpanded(False)
+    for name in DROPPED_LAYERS:
+        for layer in project.mapLayersByName(name):
+            project.removeMapLayer(layer.id())
+            print(f"  removed {name}")
     setup_type_dropdowns(project)
+    setup_defaults(project)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     project.write(str(OUT))
     print(f"wrote {OUT}")

@@ -14,6 +14,10 @@ from skimage.morphology import h_minima
 from skimage.segmentation import watershed
 from whitebox import WhiteboxTools
 
+DEPR_LEVELS = [0.1, 0.3, 1.0]  # m, outline levels of make_depressions.py
+DEPR_M = 2.0  # m, search radius around a point
+MAX_DIAM_M = 30.0  # m, field widths are 1.6-16 m; anything bigger is a basin
+
 
 def clip_to_aoi(dem_path: Path, aoi_path: Path, output_path: Path) -> None:
     """Clip a DEM to an AOI polygon, cropping to its bounding box."""
@@ -279,3 +283,28 @@ def random_points_in_polygon(
         points.append(candidate)
 
     return gpd.GeoDataFrame(geometry=points, crs=crs)
+
+
+def depression_at(
+    pt, dep: gpd.GeoDataFrame, depr_m: float = DEPR_M, max_diam_m: float = MAX_DIAM_M
+):
+    """Smallest-level closed-depression outline around a point that is still doline-sized.
+
+    dep: outlines with level_m / area_m2 / max_depth_m (scripts/make_depressions.py).
+    Takes the nearest outline within depr_m at 0.1 m; if that is a whole basin
+    (equivalent diameter > max_diam_m) steps down to 0.3 m, then 1.0 m. Returns
+    (geometry, depth below that level, diameter, number of deeper sub-pits >= 1 m2)
+    or None."""
+    for k, level in enumerate(DEPR_LEVELS):
+        lv = dep[dep.level_m == level]
+        dist = lv.distance(pt)
+        if not len(lv) or dist.min() > depr_m:
+            return None
+        row = lv.loc[dist.idxmin()]
+        diam = 2 * np.sqrt(row.geometry.area / np.pi)
+        if diam <= max_diam_m:
+            deeper = DEPR_LEVELS[k + 1] if k + 1 < len(DEPR_LEVELS) else None
+            sub = dep[(dep.level_m == deeper) & (dep.area_m2 >= 1)] if deeper else dep.iloc[:0]
+            n_sub = int(sub.within(row.geometry.buffer(0.01)).sum())
+            return row.geometry, row.max_depth_m - level, diam, n_sub
+    return None

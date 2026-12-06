@@ -30,13 +30,11 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
+from master_thesis.doline_detection import depression_at
 from master_thesis.paths import FIELD_DATA, MANUAL, PROCESSED
 
 CRS = "EPSG:32632"
 FIELD_M = 5.0
-DEPR_M = 2.0
-MAX_DIAM_M = 30.0  # field widths are 1.6-16 m; anything bigger is a basin
-LEVELS = [0.1, 0.3, 1.0]
 OUT = PROCESSED / "doline_type_suggestions.csv"
 
 
@@ -54,23 +52,6 @@ def elongation(geom) -> float:
     rect = np.asarray(geom.minimum_rotated_rectangle.exterior.coords)
     sides = np.hypot(*np.diff(rect[:3], axis=0).T)
     return float(sides.max() / max(sides.min(), 1e-6))
-
-
-def depression_at(pt, dep: gpd.GeoDataFrame):
-    """Smallest-level outline around the point that is still doline-sized."""
-    for k, level in enumerate(LEVELS):
-        lv = dep[dep.level_m == level]
-        dist = lv.distance(pt)
-        if not len(lv) or dist.min() > DEPR_M:
-            return None
-        row = lv.loc[dist.idxmin()]
-        diam = 2 * np.sqrt(row.geometry.area / np.pi)
-        if diam <= MAX_DIAM_M:
-            deeper = LEVELS[k + 1] if k + 1 < len(LEVELS) else None
-            sub = dep[(dep.level_m == deeper) & (dep.area_m2 >= 1)] if deeper else dep.iloc[:0]
-            n_sub = int(sub.within(row.geometry.buffer(0.01)).sum())
-            return row.geometry, row.max_depth_m - level, diam, n_sub
-    return None
 
 
 def main() -> None:

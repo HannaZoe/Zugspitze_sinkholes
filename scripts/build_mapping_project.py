@@ -59,6 +59,7 @@ POINTS = ROOT / "data" / "manual" / "sinkhole_points.gpkg"
 POINT_LAYER = "Dolinen-Punkte (zu setzen)"
 OPENINGS = ROOT / "data" / "manual" / "sinkhole_openings.gpkg"
 OPENING_LAYER = "Oeffnungen (alle Epochen)"
+REF_RIMS = ROOT / "data" / "processed" / "reference_rims_lidar.gpkg"  # make_reference_rims.py
 GRID = ROOT / "data" / "manual" / "mapping_grid.gpkg"  # scripts/make_mapping_grid.py
 GRID_LAYER = "Suchraster 100 m (done abhaken)"
 DROPPED_LAYERS = ["DOP 2003-09-04"]  # epoch dropped 2026-12-06
@@ -155,7 +156,11 @@ GROUPS = [
          ep == "2025-08-20")
         for label, ep in EPOCH_LAYERS.items()
     ]),
-    ("Senken aus LiDAR-DSM (Hilfe)", [
+    ("Senken aus LiDAR-DSM", [
+        *[(f"Referenzkontur LiDAR {lab} (pro Punkt)", f"{REF_RIMS}|layername={ep}",
+           ep == "20250820")
+          for lab, ep in [("Aug 2025", "20250820"), ("Okt 2024", "20241025"),
+                          ("Jun 2025 (Schnee!)", "20250604")]],
         ("Senkenkonturen Aug 2025", f"{DEPR / 'depressions.gpkg'}|layername=20250820", True),
         ("Senkenkonturen Okt 2024", f"{DEPR / 'depressions.gpkg'}|layername=20241025", False),
         ("Senkenkonturen Jun 2025 (Schnee!)",
@@ -294,6 +299,22 @@ def setup_openings(layer: QgsVectorLayer) -> None:
     layer.setDefaultValueDefinition(
         f("source"), QgsDefaultValue(f"if(\"epoch\" IN ({uav}), 'UAV RGB', 'DOP20')", True)
     )
+
+
+def setup_reference(layer: QgsVectorLayer) -> None:
+    """LiDAR-only reference outline per point: magenta dashes, id label, read-only."""
+    layer.renderer().setSymbol(QgsFillSymbol.createSimple({
+        "color": "0,0,0,0", "outline_color": "255,0,200", "outline_width": "0.5",
+        "outline_style": "dash",
+    }))  # fmt: skip
+    label = QgsPalLayerSettings()
+    label.fieldName = "id"
+    fmt = label.format()
+    fmt.setColor(QColor(255, 0, 200))
+    label.setFormat(fmt)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(label))
+    layer.setLabelsEnabled(False)
+    layer.setReadOnly(True)
 
 
 def setup_grid(layer: QgsVectorLayer) -> None:
@@ -557,6 +578,8 @@ def main() -> None:
                 setup_units(layer)
             if name == FAULTS_LAYER:
                 setup_faults(layer)
+            if name.startswith("Referenzkontur"):
+                setup_reference(layer)
             if name == GRID_LAYER:
                 setup_grid(layer)
             if name.startswith("Lokales Relief"):
@@ -568,7 +591,7 @@ def main() -> None:
         if group_name not in (
             "Kartierung",
             "Schummerung (LiDAR)",
-            "Senken aus LiDAR-DSM (Hilfe)",
+            "Senken aus LiDAR-DSM",
             "Polygone pro Epoche",
         ):
             group.setExpanded(False)

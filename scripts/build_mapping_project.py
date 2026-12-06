@@ -81,12 +81,17 @@ UNIT_COLOURS = {
 TYPES = ["sinkhole - funnel", "sinkhole - bowl", "sinkhole - elongated", "cave",
          "multi-sinkhole", "unclear"]  # fmt: skip
 # mapping confidence 1-5 (T. Ullmann, meeting 2026-11-25), label shown -> value stored
-CONFIDENCE = {
-    "5 certain: clear in LiDAR and image, or field-confirmed": 5,
-    "4 likely: clear in LiDAR and image": 4,
-    "3 probable: clear in one source, ambiguous in the other": 3,
-    "2 possible: weak signal, rim partly unclear": 2,
-    "1 doubtful: candidate only (e.g. shadow, shallow hollow)": 1,
+# confidence 1-3 (1 = best). Points: is it a sinkhole at all? Rims/openings: how
+# well is the extent (outline) known?
+CONFIDENCE_POINTS = {
+    "1 high: clearly a closed depression (LiDAR and image, or field)": 1,
+    "2 medium: probably a depression, one source ambiguous": 2,
+    "3 low: candidate only (shadow, shallow hollow, snow)": 3,
+}
+CONFIDENCE_EXTENT = {
+    "1 high: outline traceable along the whole perimeter": 1,
+    "2 medium: outline clear for most of it, rest interpolated": 2,
+    "3 low: outline mostly approximate": 3,
 }
 MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "n.a."]}
 # one filtered, editable layer per epoch of the same polygon file
@@ -407,9 +412,11 @@ def setup_type_dropdowns(project: QgsProject) -> None:
                     "ValueMap", {"map": [{v: v} for v in values]},
                 ))  # fmt: skip
         idx = layer.fields().indexOf("confidence")
+        is_point = src.startswith(sources[0])
+        conf = CONFIDENCE_POINTS if is_point else CONFIDENCE_EXTENT
         if idx >= 0:
             layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup(
-                "ValueMap", {"map": [{k: v} for k, v in CONFIDENCE.items()]},
+                "ValueMap", {"map": [{k: v} for k, v in conf.items()]},
             ))  # fmt: skip
 
 

@@ -15,8 +15,10 @@ The older Zugspitze.qgz is left alone.
 The doline point layer (same fields as the polygon layer, auto-numbered id)
 and the opening layer (small polygons of the visible dark opening/core of a
 doline, mappable in every epoch incl. DOP20 and 2026, see mapping protocol)
-are created on first run if they don't exist yet. New groups and layers are
-inserted at their place in GROUPS, so vectors stay above the rasters.
+are created on first run if they don't exist yet. Every run sorts all layers
+into the nested groups of GROUPS (matched by source, so renamed layers keep
+their name); layers not listed there go to "9 Sonstiges". Group on/off states
+are kept. Multi features (field `multi` = yes) are drawn orange.
 """
 
 import os
@@ -46,7 +48,7 @@ from qgis.core import (
     QgsVectorLayerSimpleLabeling,
     QgsWkbTypes,
 )
-from qgis.PyQt.QtCore import QMetaType
+from qgis.PyQt.QtCore import QMetaType, Qt
 from qgis.PyQt.QtGui import QColor
 
 ROOT = Path(os.environ.get("THESIS_ROOT", Path(__file__).resolve().parents[2] / "Master_Thesis"))
@@ -135,93 +137,104 @@ REVIEW_POINTS = {
     "Alte Punkte ohne Treffer (> 10 m)": "0,200,0",
 }
 
-# (group, [(layer name, path, visible)]), top of the legend first
+# LiDAR epochs: (label, file date, suffix for the snow-covered June flight)
+LIDAR = [("Aug 2025", "20250820", ""), ("Okt 2024", "20241025", ""),
+         ("Jun 2025", "20250604", " (Schnee!)")]  # fmt: skip
+HS = CO / "hillshade"
+GLAC = GLACIAL / "glacier_outlines.gpkg"
+
+
+def lidar_group(lab: str, ep: str, snow: str) -> list:
+    """One subgroup per LiDAR epoch: outlines on top, then the shape rasters."""
+    layers = [
+        (
+            f"Referenzkontur LiDAR {lab}{snow} (pro Punkt)",
+            f"{REF_RIMS}|layername={ep}",
+            ep == "20250820",
+        ),
+        (
+            f"Senkenkonturen {lab}{snow}",
+            f"{DEPR / 'depressions.gpkg'}|layername={ep}",
+            ep == "20250820",
+        ),
+        (
+            f"Schummerung multidirektional {lab}",
+            HS / f"{ep}_terra_ppk_lidar_dsm_hillshade_multi.tif",
+            False,
+        ),
+        (f"Neigung {lab} [Grad]", HS / f"{ep}_terra_ppk_lidar_dsm_slope.tif", False),
+        (f"{lab} LiDAR", HS / f"{ep}_terra_ppk_lidar_dsm_hillshade.tif", ep == "20250820"),
+    ]
+    if ep == "20250820":
+        layers.insert(2, ("Senkentiefe Aug 2025 [m]", DEPR / "20250820_depth.tif", False))
+    return layers
+
+
+# (group path, [(layer name, path, visible)]), top of the legend first. "/" nests
+# groups. Layers are matched by source (Hanna renames layers) and moved to their
+# group on every run; layers not listed here end up in "9 Sonstiges".
 GROUPS = [
-    ("Kartierung", [
-        (GRID_LAYER, f"{GRID}|layername=grid", True),
+    ("1 Kartierung/Inventar (Punkte, Oeffnungen)", [
         (POINT_LAYER, f"{POINTS}|layername=sinkhole_points", True),
-        ("Dolinen-Polygone (zu digitalisieren)", f"{POLYGONS}|layername=sinkholes", True),
         (OPENING_LAYER, f"{OPENINGS}|layername=openings", True),
+    ]),
+    ("1 Kartierung/Raender pro Epoche", [
+        (f"Polygone {label}", f"{POLYGONS}|layername=sinkholes|subset=\"epoch\" = '{ep}'",
+         ep == "2025-08-20")
+        for label, ep in EPOCH_LAYERS.items()
+    ]),
+    ("1 Kartierung/Suchraster", [(GRID_LAYER, f"{GRID}|layername=grid", True)]),
+    ("2 Feld und Altdaten", [
         ("Feldpunkte Aug 2026",
          str(ROOT / "fieldwork/field_data/fieldwork_annotations.gpkg"), True),
         (PHOTO_LAYER, f"{PHOTOS}|layername=field_photos", True),
         ("Dolinenpunkte (Sinkholes.shp)", str(ROOT / "data/manual/Sinkholes.shp"), True),
         ("Verdachtsflaechen", str(ROOT / "data/manual/Suspicious_Areas.shp"), False),
-        ("Umriss groesste Befliegung (Aug 2026 3M)", f"{FOOTPRINTS}|layername=largest", True),
-        ("Umrisse aller Fluege", f"{FOOTPRINTS}|layername=footprints", False),
     ]),
-    # review layers (make_mapping_review.py) are one-off: drag them in when needed
-    ("Polygone pro Epoche", [
-        (f"Polygone {label}", f"{POLYGONS}|layername=sinkholes|subset=\"epoch\" = '{ep}'",
-         ep == "2025-08-20")
-        for label, ep in EPOCH_LAYERS.items()
+    *[(f"3 LiDAR-Form (UAV)/{lab}{snow}", lidar_group(lab, ep, snow))
+      for lab, ep, snow in LIDAR],
+    ("4 Bilder/Drohnen-Orthos", [
+        ("Aug 2025 RGB (Referenz)", CO / "20250820_terra_ppk_rgb_om.tif", True),
+        ("Okt 2024 RGB", CO / "20241025_terra_ppk_rgb_om.tif", False),
+        ("Jun 2025 RGB (Schnee!)", CO / "20250604_terra_ppk_rgb_om.tif", False),
+        ("Aug 2026 RGB (3M)",
+         CO / "20260827_terra_rtk_rgb_om_20cm_local_coregistration.tif", False),
+        ("Aug 2026 Thermal (3T)",
+         CO / "20260827_terra_rtk_thermal_ir_om_20cm_local_coregistration.tif", False),
     ]),
-    ("Senken aus LiDAR-DSM", [
-        *[(f"Referenzkontur LiDAR {lab} (pro Punkt)", f"{REF_RIMS}|layername={ep}",
-           ep == "20250820")
-          for lab, ep in [("Aug 2025", "20250820"), ("Okt 2024", "20241025"),
-                          ("Jun 2025 (Schnee!)", "20250604")]],
-        ("Senkenkonturen Aug 2025", f"{DEPR / 'depressions.gpkg'}|layername=20250820", True),
-        ("Senkenkonturen Okt 2024", f"{DEPR / 'depressions.gpkg'}|layername=20241025", False),
-        ("Senkenkonturen Jun 2025 (Schnee!)",
-         f"{DEPR / 'depressions.gpkg'}|layername=20250604", False),
-        ("Senkentiefe Aug 2025 [m]", DEPR / "20250820_depth.tif", False),
+    ("4 Bilder/Historische DOP20", [
+        (f"DOP {d}", CO / f"bavaria_dop20_{d}.tif", False) for d in DOP_EPOCHS[::-1]
     ]),
-    ("Form ohne Lichtrichtung (LiDAR)", [
-        *[(f"Schummerung multidirektional {lab}",
-           CO / f"hillshade/{ep}_terra_ppk_lidar_dsm_hillshade_multi.tif", False)
-          for lab, ep in [("Aug 2025", "20250820"), ("Jun 2025", "20250604"),
-                          ("Okt 2024", "20241025")]],
-        *[(f"Neigung {lab} [Grad]", CO / f"hillshade/{ep}_terra_ppk_lidar_dsm_slope.tif", False)
-          for lab, ep in [("Aug 2025", "20250820"), ("Jun 2025", "20250604"),
-                          ("Okt 2024", "20241025")]],
-    ]),
-    ("Gletscherstaende", [
-        ("Gletscher Kleine Eiszeit (max., Rekonstruktion)",
-         f"{GLACIAL / 'glacier_outlines.gpkg'}|layername=outlines|subset=\"year\" = 1850", True),
-        ("Gletscher 1892", f"{GLACIAL / 'glacier_outlines.gpkg'}|layername=outlines"
-         "|subset=\"year\" = 1892", True),
-        ("Gletscher 1949-2025", f"{GLACIAL / 'glacier_outlines.gpkg'}|layername=outlines"
-         "|subset=\"year\" >= 1949", False),
-    ]),
-    ("Glazialmorphologie (DGM1)", [
-        ("Lokales Relief DGM1 (Waelle rot, Senken blau)", GLACIAL / "lrm.tif", False),
-        ("Schummerung DGM1 multidirektional (gross)", GLACIAL / "hillshade_multi.tif", False),
-    ]),
-    ("Geologie dGK25 (LfU Bayern, CC BY 4.0)", [
+    ("5 Kontext/Geologie dGK25 (LfU Bayern, CC BY 4.0)", [
         (FAULTS_LAYER, f"{DGK_VEC}|layername=faults", True),
         (UNITS_LAYER, f"{DGK_VEC}|layername=units", False),
         ("Stoerungen / Strukturlinien (dGK25)", "wms:strukturln_dgk25", True),
         ("Geologische Einheiten (dGK25)", "wms:geoleinheit_dgk25", False),
         ("GK25 gescannt mit Kuerzeln", "wms:dgk25_raster", False),
     ]),
-    ("Schummerung (LiDAR)", [
-        ("Aug 2025 LiDAR", CO / "hillshade/20250820_terra_ppk_lidar_dsm_hillshade.tif", True),
-        ("Jun 2025 LiDAR", CO / "hillshade/20250604_terra_ppk_lidar_dsm_hillshade.tif", False),
-        ("Okt 2024 LiDAR", CO / "hillshade/20241025_terra_ppk_lidar_dsm_hillshade.tif", False),
-        ("DGM1", CO / "hillshade/bavaria_dgm1_hillshade.tif", False),
+    ("5 Kontext/Gletscher und Glazialmorphologie", [
+        ("Gletscher Kleine Eiszeit (max., Rekonstruktion)",
+         f"{GLAC}|layername=outlines|subset=\"year\" = 1850", True),
+        ("Gletscher 1892", f"{GLAC}|layername=outlines|subset=\"year\" = 1892", True),
+        ("Gletscher 1949-2025", f"{GLAC}|layername=outlines|subset=\"year\" >= 1949", False),
+        ("Lokales Relief DGM1 (Waelle rot, Senken blau)", GLACIAL / "lrm.tif", False),
+        ("Schummerung DGM1 multidirektional (gross)", GLACIAL / "hillshade_multi.tif", False),
+        ("DGM1", HS / "bavaria_dgm1_hillshade.tif", False),
     ]),
-    ("Drohnen-Orthos", [
-        ("Aug 2025 RGB (Referenz)", CO / "20250820_terra_ppk_rgb_om.tif", True),
-        ("Aug 2026 RGB (3M)",
-         CO / "20260827_terra_rtk_rgb_om_20cm_local_coregistration.tif", False),
-        ("Aug 2026 Thermal (3T)",
-         CO / "20260827_terra_rtk_thermal_ir_om_20cm_local_coregistration.tif", False),
-        ("Jun 2025 RGB (Schnee!)", CO / "20250604_terra_ppk_rgb_om.tif", False),
-        ("Okt 2024 RGB", CO / "20241025_terra_ppk_rgb_om.tif", False),
-    ]),
-    ("Historische DOP20", [
-        (f"DOP {d}", CO / f"bavaria_dop20_{d}.tif", False)
-        for d in ["2024-07-30", "2022-06-12", "2020-07-08", "2018-09-11", "2015-07-01",
-                  "2012-07-27", "2009-09-01", "2006-07-02"]
-    ]),
-    ("Hilfslayer", [
+    ("5 Kontext/Datenqualitaet und Flugumrisse", [
+        ("Umriss groesste Befliegung (Aug 2026 3M)", f"{FOOTPRINTS}|layername=largest", True),
+        ("Umrisse aller Fluege", f"{FOOTPRINTS}|layername=footprints", False),
         ("LoD95 Jun -> Aug 2025 [m]",
          ROOT / "data/processed/uncertainty_1m/lod95_20250820_20250604.tif", False),
         ("LoD95 Okt 2024 -> Aug 2025 [m]",
          ROOT / "data/processed/uncertainty_1m/lod95_20250820_20241025.tif", False),
     ]),
 ]  # fmt: skip
+EXPANDED = {"1 Kartierung", "1 Kartierung/Inventar (Punkte, Oeffnungen)",
+            "1 Kartierung/Raender pro Epoche", "3 LiDAR-Form (UAV)",
+            "3 LiDAR-Form (UAV)/Aug 2025", "4 Bilder", "4 Bilder/Drohnen-Orthos"}  # fmt: skip
+OTHER = "9 Sonstiges (nicht im Builder)"
+OFF = {"Gletscher und Glazialmorphologie"}  # new groups that start unticked
 
 
 def setup_photos(layer: QgsVectorLayer) -> None:
@@ -502,6 +515,7 @@ def setup_type_dropdowns(project: QgsProject) -> None:
         widgets = {
             "type": QgsEditorWidgetSetup("CheckBox", CAVE),
             "water_filled": QgsEditorWidgetSetup("CheckBox", YES_NO),
+            "multi": QgsEditorWidgetSetup("CheckBox", YES_NO),
             "epoch": value_map(epochs),
             "source": value_map(SOURCES),
             "confidence": value_map(CONFIDENCE_POINTS if is_point else CONFIDENCE_EXTENT),
@@ -512,10 +526,98 @@ def setup_type_dropdowns(project: QgsProject) -> None:
             idx = layer.fields().indexOf(field)
             if idx >= 0:
                 layer.setEditorWidgetSetup(idx, widget)
-        for field, expr in [("type", "'no cave'"), ("water_filled", "'no'")]:
+        for field, expr in [("type", "'no cave'"), ("water_filled", "'no'"), ("multi", "'no'")]:
             idx = layer.fields().indexOf(field)
             if idx >= 0 and not layer.defaultValueDefinition(idx).expression():
                 layer.setDefaultValueDefinition(idx, QgsDefaultValue(expr))
+
+
+def group_at(root, path: str):
+    """Nested group for "a/b/c", created where missing."""
+    node = root
+    for part in path.split("/"):
+        kids = [c for c in node.children() if hasattr(c, "addGroup") and c.name() == part]
+        node = kids[0] if kids else node.addGroup(part)
+    return node
+
+
+def arrange(project: QgsProject) -> None:
+    """Move every layer into its GROUPS path, in GROUPS order; unknown ones to OTHER.
+
+    Layers are matched by source first (Hanna renames them), then by name.
+    Groups left empty afterwards are removed."""
+    root = project.layerTreeRoot()
+    checked = {g.name(): g.itemVisibilityChecked() for g in root.findGroups(True)}
+    by_src = {}
+    for node in root.findLayers():
+        src = node.layer().source().replace("\\", "/").lower()
+        by_src.setdefault(src, node.layer().id())
+        by_src.setdefault(node.layer().name(), node.layer().id())
+    order, placed = [], set()
+    for path, layers in GROUPS:
+        for name, src, _ in layers:
+            key = str(src).replace("\\", "/").lower()
+            lid = by_src.get(key) or by_src.get(name)
+            if lid is None and str(src).startswith("wms:"):
+                lid = next((lyr.id() for lyr in project.mapLayers().values()
+                            if f"layers={str(src)[4:]}&" in lyr.source()), None)  # fmt: skip
+            if lid and lid not in placed:
+                order.append((path, lid))
+                placed.add(lid)
+    order += [(OTHER, n.layer().id()) for n in root.findLayers() if n.layer().id() not in placed]
+    for path, lid in order:
+        node = root.findLayer(lid)
+        target = group_at(root, path)
+        clone = node.clone()
+        target.addChildNode(clone)
+        node.parent().removeChildNode(node)
+
+    def prune(group, prefix=""):
+        for child in list(group.children()):
+            if hasattr(child, "addGroup"):
+                full = f"{prefix}{child.name()}"
+                prune(child, full + "/")
+                if not child.children():
+                    group.removeChildNode(child)
+                else:
+                    child.setExpanded(full in EXPANDED)
+                    on = checked.get(child.name(), child.name() not in OFF)
+                    child.setItemVisibilityChecked(on)
+
+    prune(root)
+    top = [path.split("/")[0] for path, _ in GROUPS] + [OTHER]
+    for i, name in enumerate(dict.fromkeys(top)):  # top-level order as in GROUPS
+        grp = root.findGroup(name)
+        if grp is not None and root.children().index(grp) != i:
+            clone = grp.clone()
+            root.insertChildNode(i, clone)
+            root.removeChildNode(grp)
+
+
+def setup_multi_style(project: QgsProject) -> None:
+    """Multi features (several sub-pits, outline approximate) drawn orange and dashed.
+
+    Wraps whatever symbol the layer has into a rule-based renderer once."""
+    from qgis.core import QgsRuleBasedRenderer
+
+    srcs = tuple(str(f).replace("\\", "/").lower() for f in (POINTS, POLYGONS))
+    for layer in project.mapLayers().values():
+        src = layer.source().replace("\\", "/").lower()
+        if layer.type() != 0 or not src.startswith(srcs) or layer.fields().indexOf("multi") < 0:
+            continue
+        if isinstance(layer.renderer(), QgsRuleBasedRenderer):
+            continue
+        base = layer.renderer().symbol().clone()
+        multi = base.clone()
+        multi.setColor(QColor(255, 140, 0))
+        if src.startswith(srcs[1]):
+            multi.symbolLayer(0).setStrokeColor(QColor(255, 140, 0))
+            multi.symbolLayer(0).setStrokeStyle(Qt.DashLine)
+            multi.symbolLayer(0).setFillColor(QColor(0, 0, 0, 0))
+        rule = QgsRuleBasedRenderer.Rule(None)
+        rule.appendChild(QgsRuleBasedRenderer.Rule(multi, 0, 0, "\"multi\" = 'yes'", "multi"))
+        rule.appendChild(QgsRuleBasedRenderer.Rule(base, 0, 0, "ELSE", "einzeln"))
+        layer.setRenderer(QgsRuleBasedRenderer(rule))
 
 
 def main() -> None:
@@ -534,9 +636,8 @@ def main() -> None:
     layers_now = project.mapLayers().values()
     existing = {layer.name() for layer in layers_now} | {norm(lyr.source()) for lyr in layers_now}
     root = project.layerTreeRoot()
-    for g_idx, (group_name, layers) in enumerate(GROUPS):
-        group = root.findGroup(group_name) or root.insertGroup(g_idx, group_name)
-        for l_idx, (name, path, visible) in enumerate(layers):
+    for _, layers in GROUPS:
+        for name, path, visible in layers:
             path = str(path)
             if name in existing or norm(path) in existing:
                 continue
@@ -585,22 +686,16 @@ def main() -> None:
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)
-            pos = min(l_idx, len(group.children()))
-            group.insertLayer(pos, layer).setItemVisibilityChecked(visible)
+            root.addLayer(layer).setItemVisibilityChecked(visible)
             print(f"  added {name}")
-        if group_name not in (
-            "Kartierung",
-            "Schummerung (LiDAR)",
-            "Senken aus LiDAR-DSM",
-            "Polygone pro Epoche",
-        ):
-            group.setExpanded(False)
+    arrange(project)
     for name in DROPPED_LAYERS:
         for layer in project.mapLayersByName(name):
             project.removeMapLayer(layer.id())
             print(f"  removed {name}")
     setup_type_dropdowns(project)
     setup_defaults(project)
+    setup_multi_style(project)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     project.write(str(OUT))
     print(f"wrote {OUT}")

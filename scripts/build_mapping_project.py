@@ -34,6 +34,7 @@ from qgis.core import (
     QgsDefaultValue,
     QgsEditorWidgetSetup,
     QgsField,
+    QgsFieldConstraints,
     QgsFields,
     QgsFillSymbol,
     QgsMarkerSymbol,
@@ -68,6 +69,7 @@ DROPPED_LAYERS = ["DOP 2003-09-04"]  # epoch dropped 2026-12-06
 LIDAR_SOURCE = "UAV RGB + LiDAR hillshade"
 EPOCH_SOURCE = {"2026-08-27": "UAV RGB (Mavic 3M)"}  # rim source per epoch, else LIDAR_SOURCE
 UAV_EPOCHS = ["2024-10-25", "2025-06-04", "2025-08-20", "2026-08-27"]
+REF_EPOCH = "2025-08-20"  # Aug 2025 reference inventory
 DOP_EPOCHS = ["2006-07-02", "2009-09-01", "2012-07-27", "2015-07-01",
               "2018-09-11", "2020-07-08", "2022-06-12", "2024-07-30"]  # fmt: skip
 DEPR = ROOT / "data" / "processed" / "depressions"
@@ -109,6 +111,8 @@ MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "
 # one filtered, editable layer per epoch of the same polygon file
 EPOCH_LAYERS = {"Okt 2024": "2024-10-25", "Jun 2025": "2025-06-04",
                 "Aug 2025 (Referenz)": "2025-08-20", "Aug 2026": "2026-08-27"}  # fmt: skip
+# openings: one filtered layer per epoch being mapped (add epochs when they are due)
+OPENING_EPOCHS = {"Aug 2025": "2025-08-20"}
 # LfU Bayern digital geological map 1:25,000 (WMS, CC BY 4.0): "wms:<layer>" paths
 DGK25 = "https://www.lfu.bayern.de/gdi/wms/geologie/dgk25?"
 WMS_OPACITY = {"geoleinheit_dgk25": 0.45, "dgk25_raster": 0.6}
@@ -178,6 +182,10 @@ GROUPS = [
         (POINT_LAYER, f"{POINTS}|layername=sinkhole_points", True),
         (OPENING_LAYER, f"{OPENINGS}|layername=openings", True),
     ]),
+    ("1 Kartierung/Oeffnungen pro Epoche", [
+        (f"Oeffnungen {label}", f"{OPENINGS}|layername=openings|subset=\"epoch\" = '{ep}'", True)
+        for label, ep in OPENING_EPOCHS.items()
+    ]),
     ("1 Kartierung/Raender pro Epoche", [
         (f"Polygone {label}", f"{POLYGONS}|layername=sinkholes|subset=\"epoch\" = '{ep}'",
          ep == "2025-08-20")
@@ -231,7 +239,8 @@ GROUPS = [
     ]),
 ]  # fmt: skip
 EXPANDED = {"1 Kartierung", "1 Kartierung/Inventar (Punkte, Oeffnungen)",
-            "1 Kartierung/Raender pro Epoche", "3 LiDAR-Form (UAV)",
+            "1 Kartierung/Raender pro Epoche", "1 Kartierung/Oeffnungen pro Epoche",
+            "3 LiDAR-Form (UAV)",
             "3 LiDAR-Form (UAV)/Aug 2025", "4 Bilder", "4 Bilder/Drohnen-Orthos"}  # fmt: skip
 OTHER = "9 Sonstiges (nicht im Builder)"
 OFF = {"Gletscher und Glazialmorphologie"}  # new groups that start unticked
@@ -378,6 +387,15 @@ def setup_defaults(project: QgsProject) -> None:
                 source = EPOCH_SOURCE.get(ep, LIDAR_SOURCE)
                 values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'"}
                 values["id"] = near_id
+                if ep == REF_EPOCH:  # snow-free reference, nothing to compare against
+                    values.update(snow="'none'", changed="'n.a.'")
+        elif src.startswith(str(OPENINGS).replace("\\", "/").lower()) and layer.subsetString():
+            ep = next((e for e in UAV_EPOCHS + DOP_EPOCHS if e in layer.subsetString()), None)
+            source = "DOP20" if ep in DOP_EPOCHS else EPOCH_SOURCE.get(ep, "UAV RGB")
+            values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'", "id": near_id}
+            idx = f("confidence")  # soft reminder: the form warns when it is left empty
+            layer.setFieldConstraint(idx, QgsFieldConstraints.ConstraintNotNull,
+                                     QgsFieldConstraints.ConstraintStrengthSoft)  # fmt: skip
         elif layer.name() == OPENING_LAYER:
             layer.setEditorWidgetSetup(f("epoch"), QgsEditorWidgetSetup(
                 "ValueMap", {"map": [{e: e} for e in UAV_EPOCHS + DOP_EPOCHS]}))  # fmt: skip
@@ -667,7 +685,7 @@ def main() -> None:
                 }))  # fmt: skip
             if name == PHOTO_LAYER:
                 setup_photos(layer)
-            if name == OPENING_LAYER:
+            if name.startswith("Oeffnungen"):
                 setup_openings(layer)
             if name.startswith("Neigung"):
                 setup_slope(layer)

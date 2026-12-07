@@ -392,7 +392,11 @@ def setup_defaults(project: QgsProject) -> None:
         elif src.startswith(str(OPENINGS).replace("\\", "/").lower()) and layer.subsetString():
             ep = next((e for e in UAV_EPOCHS + DOP_EPOCHS if e in layer.subsetString()), None)
             source = "DOP20" if ep in DOP_EPOCHS else EPOCH_SOURCE.get(ep, "UAV RGB")
-            values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'", "id": near_id}
+            # id of the same-epoch rim the opening lies in, else the nearest point
+            rim = next((f"Polygone {lab}" for lab, e in EPOCH_LAYERS.items() if e == ep), None)
+            in_rim = f"array_first(overlay_intersects('{rim}', \"id\"))" if rim else "NULL"
+            values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'",
+                      "id": f"coalesce({in_rim}, {near_id})"}  # fmt: skip
             idx = f("confidence")  # soft reminder: the form warns when it is left empty
             layer.setFieldConstraint(idx, QgsFieldConstraints.ConstraintNotNull,
                                      QgsFieldConstraints.ConstraintStrengthSoft)  # fmt: skip

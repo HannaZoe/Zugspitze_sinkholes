@@ -603,13 +603,25 @@ def arrange(project: QgsProject) -> None:
                     child.setItemVisibilityChecked(on)
 
     prune(root)
-    top = [path.split("/")[0] for path, _ in GROUPS] + [OTHER]
-    for i, name in enumerate(dict.fromkeys(top)):  # top-level order as in GROUPS
-        grp = root.findGroup(name)
-        if grp is not None and root.children().index(grp) != i:
-            clone = grp.clone()
-            root.insertChildNode(i, clone)
-            root.removeChildNode(grp)
+    # group order at every level as in GROUPS; groups never share a level with layers
+    paths = [path for path, _ in GROUPS] + [OTHER]
+
+    def order(node, prefix=""):
+        names = dict.fromkeys(p[len(prefix) :].split("/")[0] for p in paths if p.startswith(prefix))
+        for name in reversed(list(names)):
+            grp = next(
+                (g for g in node.children() if hasattr(g, "addGroup") and g.name() == name), None
+            )
+            if grp is None:
+                continue
+            if node.children().index(grp) != 0:
+                clone = grp.clone()
+                node.insertChildNode(0, clone)
+                node.removeChildNode(grp)
+                grp = clone
+            order(grp, f"{prefix}{name}/")
+
+    order(root)
 
 
 def setup_multi_style(project: QgsProject) -> None:

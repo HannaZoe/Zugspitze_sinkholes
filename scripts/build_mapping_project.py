@@ -74,6 +74,7 @@ DOP_EPOCHS = ["2006-07-02", "2009-09-01", "2012-07-27", "2015-07-01",
               "2018-09-11", "2020-07-08", "2022-06-12", "2024-07-30"]  # fmt: skip
 DEPR = ROOT / "data" / "processed" / "depressions"
 REVIEW = ROOT / "data" / "processed" / "mapping_review.gpkg"
+CHECK = ROOT / "data" / "processed" / "review"  # outline prototype and checks
 GLACIAL = ROOT / "data" / "processed" / "glacial"
 DGK_VEC = ROOT / "data" / "raw" / "dgk25" / "dgk25_vector.gpkg"
 UNITS_LAYER = "Gesteinseinheiten dGK25 (vektorisiert)"
@@ -126,6 +127,9 @@ PHOTO_TIP = (
 )
 # polygon layers drawn as outline only: layer name -> outline colour
 OUTLINES = {
+    "Prototyp: Rand automatisch (Knick)": "0,200,255",
+    "Prototyp: geschlossene Kontur (pro Punkt)": "0,60,255",
+    "LiDAR-Senken ohne Rand (Kandidaten)": "255,140,0",
     "Umriss groesste Befliegung (Aug 2026 3M)": "0,0,0",
     "Umrisse aller Fluege": "120,120,120",
     "Dolinen-Polygone (zu digitalisieren)": "230,30,30",
@@ -178,6 +182,20 @@ def lidar_group(lab: str, ep: str, snow: str) -> list:
 # groups. Layers are matched by source (Hanna renames layers) and moved to their
 # group on every run; layers not listed here end up in "9 Sonstiges".
 GROUPS = [
+    ("0 Pruefung Umriss-Konzept (Aug 2025)", [
+        ("Feld-Dolinen ohne kartierten Rand",
+         f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", True),
+        ("Prototyp: Rand automatisch (Knick)",
+         f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=rim_auto", True),
+        ("Prototyp: geschlossene Kontur (pro Punkt)",
+         f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=closed_auto", False),
+        ("Prototyp: Profilstrahlen",
+         f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=rays", False),
+        ("LiDAR-Senken ohne Rand (Kandidaten)",
+         f"{CHECK / 'rim_vs_lidar_20250820.gpkg'}|layername=candidates", False),
+        ("Hand-Rand vs LiDAR (Attribut case)",
+         f"{CHECK / 'rim_vs_lidar_20250820.gpkg'}|layername=rims", False),
+    ]),
     ("1 Kartierung/Inventar (Punkte, Oeffnungen)", [
         (POINT_LAYER, f"{POINTS}|layername=sinkhole_points", True),
         (OPENING_LAYER, f"{OPENINGS}|layername=openings", True),

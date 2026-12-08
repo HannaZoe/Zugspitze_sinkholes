@@ -64,6 +64,7 @@ POINT_LAYER = "Dolinen-Punkte (zu setzen)"
 TRACINGS = ROOT / "data" / "manual" / "rim_tracings.gpkg"
 TRACING_LAYER = "Schummerungs-Umrisse (Referenz)"
 SAMPLE_LAYER = "Validierungs-Stichprobe (20 Dolinen)"
+CAND_LAYER = "Dolinen-Kandidaten aus dem Gelaende (ohne Punkte)"
 TRACING_BASIS = "Schummerung multidirektional Aug 2025 (mean of 6 azimuths)"
 OPENINGS = ROOT / "data" / "manual" / "sinkhole_openings.gpkg"
 OPENING_LAYER = "Oeffnungen (alle Epochen)"
@@ -190,6 +191,7 @@ GROUPS = [
     ("0 Pruefung Umriss-Konzept (Aug 2025)", [
         (TRACING_LAYER, f"{TRACINGS}|layername=tracings", True),
         (SAMPLE_LAYER, f"{TRACINGS}|layername=validation_sample", True),
+        (CAND_LAYER, f"{CHECK / 'doline_candidates_20250820.gpkg'}|layername=candidates", True),
         ("Feld-Dolinen ohne kartierten Rand",
          f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", True),
         ("Prototyp: Rand automatisch (Knick)",
@@ -392,6 +394,24 @@ def setup_sample(layer: QgsVectorLayer) -> None:
     label.setFormat(fmt)
     layer.setLabeling(QgsVectorLayerSimpleLabeling(label))
     layer.setLabelsEnabled(True)
+    layer.setReadOnly(True)
+
+
+def setup_candidates(layer: QgsVectorLayer) -> None:
+    """Terrain-only candidates (doline_candidates.py): 'deutlich' solid green, 'moeglich'
+    thin dashed and switched off (mostly karren and gaps; tick it on in the legend)."""
+    from qgis.core import QgsRuleBasedRenderer
+
+    root = QgsRuleBasedRenderer.Rule(None)
+    for cls, width, style, on in [("deutlich", "0.5", "solid", True),
+                                  ("moeglich", "0.3", "dash", False)]:  # fmt: skip
+        sym = QgsFillSymbol.createSimple(
+            {"color": "0,0,0,0", "outline_color": "0,200,80", "outline_width": width,
+             "outline_style": style})  # fmt: skip
+        rule = QgsRuleBasedRenderer.Rule(sym, 0, 0, f"\"class\" = '{cls}'", cls)
+        rule.setActive(on)
+        root.appendChild(rule)
+    layer.setRenderer(QgsRuleBasedRenderer(root))
     layer.setReadOnly(True)
 
 
@@ -781,6 +801,8 @@ def main() -> None:
                 setup_tracings(layer)
             if name == SAMPLE_LAYER:
                 setup_sample(layer)
+            if name == CAND_LAYER:
+                setup_candidates(layer)
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)

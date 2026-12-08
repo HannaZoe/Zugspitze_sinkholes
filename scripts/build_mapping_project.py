@@ -193,7 +193,7 @@ GROUPS = [
         ("Feld-Dolinen ohne kartierten Rand",
          f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", True),
         ("Prototyp: Rand automatisch (Knick)",
-         f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=rim_auto", True),
+         f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=rim_auto", False),
         ("Prototyp: geschlossene Kontur (pro Punkt)",
          f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=closed_auto", False),
         ("Prototyp: Profilstrahlen",

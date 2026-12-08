@@ -61,6 +61,7 @@ CENTRE_M = 0.5  # m, the centre is the lowest point this close to the mapped poi
 MIN_R = 0.4  # m, no rim closer to the centre than this
 OUTLIER = (0.4, 2.0)  # a ray outside this x the median of its 7 neighbours is replaced
 MIN_WALL = 0.15  # relief slope (m/m, ~8.5 deg) that counts as a wall
+EDGE_SLOPE = np.tan(np.radians(25))  # ... but at the latest where it is below 25 deg
 DROP = 0.5  # rim where the slope has fallen to half the steepest wall slope
 RIM_AT = "edge"  # "bend": strongest bend, "fade": bend run out, "edge": end of steep band
 SHAPE = "fourier"  # "median": median filters; "fourier": smooth fit of HARMONICS
@@ -120,13 +121,14 @@ def rim_radius(prof: np.ndarray) -> float:
             continue
         if c[k] < c[k_conv]:
             k_conv = k
-        halved = np.all(g[k : k + n] < DROP * gmax)
+        thr = min(DROP * gmax, EDGE_SLOPE)  # steep shaft walls: the band ends at 25 deg
+        halved = np.all(g[k : k + n] < thr)
         faded = c[k_conv] < 0 and k > k_conv and c[k] > FADE * c[k_conv]
         if faded and RIM_AT == "bend":
             return k_conv * STEP
         if RIM_AT == "edge":  # outer edge of the steep band (the dark ring)
             faded = False
-        rising = g[k] > g[k - 1] + 0.02 and g[k - 1] < 0.8 * gmax
+        rising = g[k] > g[k - 1] + 0.02 and g[k - 1] < 1.3 * thr  # next wall, not a wiggle
         if halved or faded or rising:
             return k * STEP
     return np.nan

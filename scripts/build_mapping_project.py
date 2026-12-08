@@ -60,6 +60,11 @@ PHOTOS = ROOT / "fieldwork" / "field_data" / "field_photos.gpkg"
 POLYGONS = ROOT / "data" / "manual" / "sinkhole_polygons.gpkg"
 POINTS = ROOT / "data" / "manual" / "sinkhole_points.gpkg"
 POINT_LAYER = "Dolinen-Punkte (zu setzen)"
+# hand tracings on the multidirectional hillshade: reference for the outline method
+TRACINGS = ROOT / "data" / "manual" / "rim_tracings.gpkg"
+TRACING_LAYER = "Schummerungs-Umrisse (Referenz)"
+SAMPLE_LAYER = "Validierungs-Stichprobe (20 Dolinen)"
+TRACING_BASIS = "Schummerung multidirektional Aug 2025 (mean of 6 azimuths)"
 OPENINGS = ROOT / "data" / "manual" / "sinkhole_openings.gpkg"
 OPENING_LAYER = "Oeffnungen (alle Epochen)"
 REF_RIMS = ROOT / "data" / "processed" / "reference_rims_lidar.gpkg"  # make_reference_rims.py
@@ -183,6 +188,8 @@ def lidar_group(lab: str, ep: str, snow: str) -> list:
 # group on every run; layers not listed here end up in "9 Sonstiges".
 GROUPS = [
     ("0 Pruefung Umriss-Konzept (Aug 2025)", [
+        (TRACING_LAYER, f"{TRACINGS}|layername=tracings", True),
+        (SAMPLE_LAYER, f"{TRACINGS}|layername=validation_sample", True),
         ("Feld-Dolinen ohne kartierten Rand",
          f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", True),
         ("Prototyp: Rand automatisch (Knick)",
@@ -357,6 +364,37 @@ def setup_reference(layer: QgsVectorLayer) -> None:
     layer.setReadOnly(True)
 
 
+def setup_tracings(layer: QgsVectorLayer) -> None:
+    """Hillshade tracings: yellow outline, id label."""
+    layer.renderer().setSymbol(QgsFillSymbol.createSimple(
+        {"color": "0,0,0,0", "outline_color": "255,220,0", "outline_width": "0.6"}))  # fmt: skip
+    label = QgsPalLayerSettings()
+    label.fieldName = "id"
+    fmt = label.format()
+    fmt.setColor(QColor(255, 220, 0))
+    label.setFormat(fmt)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(label))
+    layer.setLabelsEnabled(True)
+
+
+def setup_sample(layer: QgsVectorLayer) -> None:
+    """Validation sample: yellow diamonds labelled 'order: id' (work through in order)."""
+    layer.renderer().setSymbol(QgsMarkerSymbol.createSimple({
+        "name": "diamond", "color": "0,0,0,0", "outline_color": "255,220,0",
+        "outline_width": "0.6", "size": "5",
+    }))  # fmt: skip
+    label = QgsPalLayerSettings()
+    label.isExpression = True
+    label.fieldName = '"order" || \': \' || "id"'
+    fmt = label.format()
+    fmt.setColor(QColor(255, 220, 0))
+    fmt.setSize(12)
+    label.setFormat(fmt)
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(label))
+    layer.setLabelsEnabled(True)
+    layer.setReadOnly(True)
+
+
 def setup_grid(layer: QgsVectorLayer) -> None:
     """Outline cells labelled with their number; ticked cells (done = 1) greyed out."""
     from qgis.core import QgsRuleBasedRenderer
@@ -418,6 +456,10 @@ def setup_defaults(project: QgsProject) -> None:
             idx = f("confidence")  # soft reminder: the form warns when it is left empty
             layer.setFieldConstraint(idx, QgsFieldConstraints.ConstraintNotNull,
                                      QgsFieldConstraints.ConstraintStrengthSoft)  # fmt: skip
+        elif src.startswith(f"{TRACINGS}|layername=tracings".replace("\\", "/").lower()):
+            values = {"id": near_id, "epoch": "'2025-08-20'",
+                      "traced": "format_date(now(), 'yyyy-MM-dd')",
+                      "basis": f"'{TRACING_BASIS}'"}  # fmt: skip
         elif layer.name() == OPENING_LAYER:
             layer.setEditorWidgetSetup(f("epoch"), QgsEditorWidgetSetup(
                 "ValueMap", {"map": [{e: e} for e in UAV_EPOCHS + DOP_EPOCHS]}))  # fmt: skip
@@ -735,6 +777,10 @@ def main() -> None:
                 setup_reference(layer)
             if name == GRID_LAYER:
                 setup_grid(layer)
+            if name == TRACING_LAYER:
+                setup_tracings(layer)
+            if name == SAMPLE_LAYER:
+                setup_sample(layer)
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)

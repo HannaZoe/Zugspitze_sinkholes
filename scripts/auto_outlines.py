@@ -4,36 +4,53 @@ The mapped points say where a doline is; the outline comes from fixed rules on
 the DSM, so it is reproducible (and can later run on other LiDAR epochs).
 Two outlines per point:
 
-- **Rim (break of slope)**: the DSM is lightly smoothed (SMOOTH_M) and the
-  regional slope removed as a tilted plane (gradient of a strongly smoothed
-  DSM, REGIONAL_M, at the seed), so a hollow on a slope looks like one on flat
-  ground. A plane, not a low-pass: subtracting a low-pass (local relief model)
-  puts an artificial raised halo around every hollow and pushes the rim out
-  (first prototype run, rims ~6x the hand rims).
-  The centre is the lowest point within CENTRE_M of the mapped point, the end
-  of a downhill walk from there (DESCENT_M; points often sit on the inner
-  wall) or the bottom of the closed depression below the point, whichever
-  gives the most rays with a wall, as long as the rim contains the point.
-  N_RAYS profiles run outward. Walking out along each, the wall is where the
-  relief rises (slope >= MIN_WALL); the rim is the outer edge of the steep
-  band: the slope stays below DROP x the steepest wall slope (at the latest
-  below EDGE_SLOPE) for SUSTAIN_M, or the next wall starts. A ray that sinks
-  below the centre or meets no wall within WALL_GAP leaves through an open
-  side, as does one that jumps beyond JUMP x the median radius (a weak wall
-  missed, the next hollow found): no rim there, the outline closes with a
-  straight chord, as a hand rim would. The radii are smoothed by a robust
-  Fourier fit (HARMONICS); the outline is clipped to the point's Voronoi
-  cell (half-way to the next doline). rays_found < RIM_CLEAR: the hillshade
-  shows no clear rim on a third of the circumference, check by eye.
+- **Rim (upper break of slope)**: the outer edge of the inward-facing walls,
+  i.e. what the multidirectional hillshade shows. That hillshade is the mean
+  of 6 equally spaced sun azimuths, so the aspect terms cancel and its
+  brightness is ~cos(slope): a slope map. Hand tracings on it
+  (Master_Thesis/data/manual/rim_tracings.gpkg) sit where the wall ends and
+  the slope reaches the level of the ground outside. Slope magnitude is a poor
+  signal for that (rough ground at 20 cm has 11-22 deg of "background" slope,
+  rays run off into boulder fields); the *radial* slope is a good one: walls
+  rise away from the centre, roughness has random aspect and averages out. At
+  the traced lines the radial slope angle falls through 15-16 deg in all 7
+  tracings (outside 4-8 deg), for steep shafts and gentle funnels alike.
+  The regional slope is removed as a tilted plane (gradient of a strongly
+  smoothed DSM, REGIONAL_M, at the seed), so a hollow on a slope looks like
+  one on flat ground (a plane, not a low-pass: subtracting a low-pass puts a
+  raised halo around every hollow, first prototype run). N_RAYS profiles run
+  out from the centre. Along each, the wall starts where the radial slope
+  angle exceeds WALL_ANGLE; a CUSUM of (angle - WALL_ANGLE) runs from there
+  and the rim is where it peaks before dropping by more than TOLERANCE (a
+  change-point detector: a ledge or a boulder gap does not end the wall, what
+  lies beyond the first clear end of it is ignored). A ray that sinks below
+  the centre (OPEN_DROP) or meets no wall within WALL_GAP leaves through an
+  open side, as does one beyond JUMP x the median radius (next hollow): no rim
+  there, the outline closes with a chord. The radii are smoothed by a robust
+  (Tukey) Fourier fit of HARMONICS terms (the tracings are near-elliptic,
+  circularity 0.93-0.96).
+  Centre: the lowest point within CENTRE_M of the mapped point, the end of a
+  downhill walk from there (DESCENT_M; points often sit on the inner wall) or
+  the bottom of the closed depression below the point, whichever gives the
+  most rays with a rim, as long as the rim contains the mapped point. The
+  outline is clipped to the point's Voronoi cell (half-way to the next
+  doline). rays_found < RIM_CLEAR: no clear rim on a third of the circle.
+  WALL_ANGLE, TOLERANCE and HARMONICS: leave-one-out over the 7 tracings
+  (experiment log, iteration 9).
 - **Closed outline (spill level)**: the largest closed depression of the
   sink-filled DSM (make_depressions.py depth raster, levels every LEVEL_STEP)
   around the seed that contains no other mapped point. Points split basins.
   None for open dolines.
 
-Prototype: runs on PROTO_N dolines per case of compare_rims_lidar.py (plus a
-cave and a multi) and compares with the hand rims. EPSG:32632, 20 cm grid.
-Output: Master_Thesis/data/processed/review/outline_prototype_20250820.gpkg
-(rim_auto, closed_auto, rays, hand).
+Evaluation: boundary distance (mean of the distances between the two
+outlines, both ways), IoU and area ratio against the hillshade tracings
+(the reference) and the hand rims of sinkhole_polygons.gpkg.
+
+    uv run python scripts/auto_outlines.py          # tracings + a sample per case
+    uv run python scripts/auto_outlines.py --all    # every doline
+
+EPSG:32632, 20 cm grid. Output: Master_Thesis/data/processed/review/
+outline_prototype_20250820.gpkg (rim_auto, closed_auto, rays, hand).
 """
 
 import sys
@@ -55,37 +72,31 @@ CRS = "EPSG:32632"
 EPOCH, DATE = "2025-08-20", "20250820"
 DSM = INTERIM / "coregistered_20cm" / f"{DATE}_terra_ppk_lidar_dsm.tif"
 DEPTH = PROCESSED / "depressions" / f"{DATE}_depth.tif"
+TRACINGS = MANUAL / "rim_tracings.gpkg"
 REVIEW = PROCESSED / "review"
 OUT = REVIEW / f"outline_prototype_{DATE}.gpkg"
 
-# m, Gaussian sigma against boulder noise; sweep 0.1-0.4 m: more smoothing smears small rims out
-SMOOTH_M = 0.15
+RES = 0.2  # m, DSM grid
 REGIONAL_M = 10.0  # m, sigma of the surface whose gradient gives the regional slope
 HALF_M = 45.0  # m, half width of the processing window
 N_RAYS = 36
 R_MAX = 20.0  # m, longest profile
-STEP = 0.2  # m, sample spacing along a profile
-CENTRE_M = 0.5  # m, the centre is the lowest point this close to the mapped point
+STEP = 0.1  # m, sample spacing along a profile (bilinear on the 20 cm grid)
+WALL_ANGLE = 16.0  # deg, radial slope angle that counts as wall (tracings: 15-16 deg at the line)
+TOLERANCE = 2.0  # deg m, CUSUM drawdown: shorter / shallower gaps do not end the wall
 MIN_R = 0.4  # m, no rim closer to the centre than this
-OUTLIER = (0.4, 2.0)  # a ray outside this x the median of its 7 neighbours is replaced
-MIN_WALL = 0.15  # relief slope (m/m, ~8.5 deg) that counts as a wall
-EDGE_SLOPE = np.tan(np.radians(25))  # ... but at the latest where it is below 25 deg
-DROP = 0.65  # rim where the slope has fallen to 65 % of the steepest wall slope
-RIM_AT = "edge"  # "bend": strongest bend, "fade": bend run out, "edge": end of steep band
-SHAPE = "fourier"  # "median": median filters; "fourier": smooth fit of HARMONICS
-HARMONICS = 3  # Fourier terms of the radius around the centre (shape prior)
-OUT_MAD = 1.5  # rays further out than this x MAD off the fit are dropped
-FADE = 0.25  # the knick has run out when the curvature is below this share
-SUSTAIN_M = 0.4  # m, ... and stays there this long (boulder noise)
 OPEN_DROP = 0.1  # m, a ray sinking this far below the centre before a wall: open side
 WALL_GAP = 3.0  # m, ... as does one that has not met a wall by then
-DESCENT_M = 2.5  # m, farthest the centre walks downhill from the mapped point
-BOTTOM_M = 8.0  # m, farthest the centre may move to the bottom of the hollow
-RIM_CLEAR = 24  # rays with a wall (of N_RAYS) for a clear rim
 JUMP = 2.0  # rays beyond this x the median radius jumped to the next hollow: no rim
-RES = 0.2  # m, DSM grid
+HARMONICS = 3  # Fourier terms of the radius around the centre (shape prior)
+TUKEY_C = 2.0  # robust fit: rays further off than this x MAD get no weight
+OUTLIER = (0.4, 2.0)  # wide gaps: a ray outside this x the median of its neighbours is replaced
+CENTRE_M = 0.5  # m, the centre is the lowest point this close to the mapped point ...
+DESCENT_M = 2.5  # m, ... or the end of a downhill walk of at most this length ...
+BOTTOM_M = 8.0  # m, ... or the bottom of the closed depression, at most this far
+RIM_CLEAR = 24  # rays with a rim (of N_RAYS) for a clear rim
 LEVEL_STEP = 0.05  # m, levels for the closed outline
-PROTO_N = 4  # dolines per case in the prototype
+PROTO_N = 4  # dolines per case in the default run
 
 
 def smooth(z: np.ndarray, sigma_px: float) -> np.ndarray:
@@ -106,77 +117,54 @@ def read_window(src, x: float, y: float, half: float):
 
 
 def rim_radius(prof: np.ndarray) -> float:
-    """Distance of the break of slope along one relief profile (NaN if none).
-
-    Walking out: the first wall is where the slope reaches MIN_WALL; after its
-    steepest point the slope decreases. The knick is the strongest convex bend
-    (steepest drop of the slope); the rim is where that bend has run out (the
-    curvature is back below FADE of its peak), or earlier where the slope has
-    halved (DROP) for SUSTAIN_M, or where the slope starts rising again (the
-    next wall, e.g. of an enclosing basin)."""
-    if not np.isfinite(prof[0]):
+    """Distance of the rim along one relief profile from the centre (NaN: open
+    side or no wall): the end of the inward-facing wall. The wall starts where
+    the radial slope angle first exceeds WALL_ANGLE; a CUSUM of (angle -
+    WALL_ANGLE) runs from there, and the rim is where it peaks before dropping
+    by more than TOLERANCE (a change-point detector: short dips inside the
+    wall, a ledge or a boulder gap, do not end it; what comes after the first
+    clear end of the wall is ignored)."""
+    valid = np.isfinite(prof)
+    n = len(prof) if valid.all() else int(np.argmin(valid))
+    if n < 5:
         return np.nan
-    g = np.gradient(prof, STEP)
-    c = np.gradient(g, STEP)
-    n = max(int(SUSTAIN_M / STEP), 1)
-    gmax, k_peak, k_conv = 0.0, None, None
-    for k in range(1, len(g) - n):  # k = 0: edge of the gradient
-        if not np.isfinite(prof[k + n]):
-            return np.nan
-        if (
-            k_peak is None
-            and gmax < MIN_WALL
-            and (prof[k] < prof[0] - OPEN_DROP or k * STEP > WALL_GAP)
-        ):
+    deg = np.degrees(np.arctan(np.gradient(prof[:n], STEP)))
+    k0 = None
+    for k in range(1, n):
+        if prof[k] < prof[0] - OPEN_DROP or k * STEP > WALL_GAP:
             return np.nan  # open side: downhill / no wall, the outline closes with a chord
-        if k * STEP < MIN_R:
-            gmax = max(gmax, g[k])
-            continue
-        if g[k] >= gmax:  # still climbing the wall
-            gmax = g[k]
-            if gmax >= MIN_WALL:
-                k_peak, k_conv = k, k
-            continue
-        if k_peak is None and gmax >= MIN_WALL:  # steepest part was inside MIN_R
-            k_peak, k_conv = k, k
-        if k_peak is None:
-            continue
-        if c[k] < c[k_conv]:
-            k_conv = k
-        thr = min(DROP * gmax, EDGE_SLOPE)  # steep shaft walls: the band ends at 25 deg
-        halved = np.all(g[k : k + n] < thr)
-        faded = c[k_conv] < 0 and k > k_conv and c[k] > FADE * c[k_conv]
-        if faded and RIM_AT == "bend":
-            return k_conv * STEP
-        if RIM_AT == "edge":  # outer edge of the steep band (the dark ring)
-            faded = False
-        rising = g[k] > g[k - 1] + 0.02 and g[k - 1] < 1.3 * thr  # next wall, not a wiggle
-        if halved or faded or rising:
-            return k * STEP
-    return np.nan
+        if deg[k] > WALL_ANGLE:
+            k0 = k
+            break
+    if k0 is None:
+        return np.nan
+    c = c_max = 0.0
+    k_max = k0
+    for k in range(k0, n):
+        c += (deg[k] - WALL_ANGLE) * STEP
+        if c > c_max:
+            c_max, k_max = c, k
+        elif c_max - c > TOLERANCE:
+            break
+    return max((k_max + 0.5) * STEP, MIN_R)
 
 
 def fourier_fit(r: np.ndarray) -> np.ndarray:
-    """Smooth closed shape through the radii: least-squares Fourier series of
-    HARMONICS terms, refitted without rays more than 2.5 MAD inside or OUT_MAD
-    outside the fit (spikes; outward is stricter: a ray that missed a weak wall
-    runs on to the next hollow, the reverse hardly happens)."""
+    """Smooth closed shape through the radii: Fourier series of HARMONICS terms,
+    iteratively reweighted (Tukey biweight), so rays that ran into a
+    neighbouring feature or stopped on a boulder carry no weight."""
     ang = np.linspace(0, 2 * np.pi, len(r), endpoint=False)
-    cols = [np.ones_like(ang)]
-    for h in range(1, HARMONICS + 1):
-        cols += [np.cos(h * ang), np.sin(h * ang)]
-    a = np.stack(cols, axis=1)
-    keep = np.isfinite(r)
-    for _ in range(3):
-        coef, *_ = np.linalg.lstsq(a[keep], r[keep], rcond=None)
-        fit = a @ coef
-        res = np.where(np.isfinite(r), r - fit, np.inf)
-        mad = np.median(np.abs(res[keep])) * 1.4826 + 0.05
-        new = (res > -2.5 * mad) & (res < OUT_MAD * mad)
-        if (new == keep).all() or new.sum() < 2 * HARMONICS + 3:
-            break
-        keep = new
-    return np.maximum(fit, MIN_R)
+    a = np.stack([np.ones_like(ang)] + [f(h * ang) for h in range(1, HARMONICS + 1)
+                                        for f in (np.cos, np.sin)], axis=1)  # fmt: skip
+    ok = np.isfinite(r)
+    rr, w = np.where(ok, r, 0.0), ok.astype(float)
+    for _ in range(10):
+        sw = np.sqrt(w)
+        coef, *_ = np.linalg.lstsq(a * sw[:, None], rr * sw, rcond=None)
+        res = rr - a @ coef
+        u = res / (TUKEY_C * (1.4826 * np.median(np.abs(res[ok])) + 0.05))
+        w = np.where(ok & (np.abs(u) < 1), (1 - u**2) ** 2, 0.0)
+    return np.maximum(a @ coef, MIN_R)
 
 
 def shape_radii(r: np.ndarray) -> np.ndarray:
@@ -188,7 +176,7 @@ def shape_radii(r: np.ndarray) -> np.ndarray:
         return r
     angs = np.linspace(0, 2 * np.pi, len(r), endpoint=False)
     gaps = np.diff(np.r_[angs[ok], angs[ok][0] + 2 * np.pi])
-    if SHAPE == "fourier" and ok.sum() >= 2 * HARMONICS + 3 and gaps.max() <= np.pi / 2:
+    if ok.sum() >= 2 * HARMONICS + 3 and gaps.max() <= np.pi / 2:
         return np.where(ok, fourier_fit(r), np.nan)
     v = r[ok]  # few rays or wide gaps: robust running median over the found ones
     for _ in range(3):
@@ -236,31 +224,28 @@ def radial_rim(rel, rc: int, cc: int) -> np.ndarray:
 
 def auto_rim(z, d, tf, seed: Point):
     """Rim around the mapped point; z (DSM) and d (sink-fill depth) on the same grid."""
-    zs = smooth(z, SMOOTH_M / RES)
     gy, gx = np.gradient(smooth(z, REGIONAL_M / RES), RES)  # per m, rows run south
     c0, r0 = ~tf * (seed.x, seed.y)
-    yy, xx = np.mgrid[0 : zs.shape[0], 0 : zs.shape[1]]
+    yy, xx = np.mgrid[0 : z.shape[0], 0 : z.shape[1]]
     i, j = int(r0), int(c0)
-    rel = zs - (gx[i, j] * (xx - j) + gy[i, j] * (yy - i)) * RES  # regional plane removed
+    rel = z - (gx[i, j] * (xx - j) + gy[i, j] * (yy - i)) * RES  # regional plane removed
     # centre candidates: the lowest point within CENTRE_M of the mapped point,
-    # the end of a downhill walk from there (points are often set on the inner
-    # wall) and the bottom of the closed depression below the point. The rim
-    # with the most rays that meet a wall wins, among those that contain the
-    # mapped point (else the centre has slipped into a neighbouring hollow).
+    # the end of a downhill walk from there and the bottom of the closed
+    # depression below the point. The rim with the most rays that find one wins,
+    # among those that contain the mapped point (else the centre has slipped
+    # into a neighbouring hollow).
     near = np.hypot(xx + 0.5 - c0, yy + 0.5 - r0) <= CENTRE_M / RES
     rc, cc = np.unravel_index(np.argmin(np.where(near & np.isfinite(rel), rel, np.inf)), rel.shape)
     cands = [(rc, cc), descend(rel, rc, cc)]
     bottom = depression_bottom(d, near)
     if bottom is not None and np.hypot(bottom[0] - rc, bottom[1] - cc) * RES <= BOTTOM_M:
         cands.append(bottom)
-    best = None
+    results = []
     for k, ctr in enumerate(dict.fromkeys((int(r), int(c)) for r, c in cands)):
         res = outline(radial_rim(rel, *ctr), tf, *ctr)
-        if k and (res[0] is None or not res[0].contains(seed)):
-            continue
-        if best is None or res[2] > best[2]:
-            best = res
-    return best
+        if k == 0 or (res[0] is not None and res[0].contains(seed)):
+            results.append(res)
+    return max(results, key=lambda r: r[2])  # first one wins ties
 
 
 def outline(radii: np.ndarray, tf, rc: int, cc: int):
@@ -315,23 +300,39 @@ def closed_outline(d, tf, seed: Point, others: list[Point]):
     return None
 
 
-def main() -> None:
-    pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS)
-    cases = gpd.read_file(REVIEW / f"rim_vs_lidar_{DATE}.gpkg", layer="rims")
-    hand = cases.set_index("id")
-    pick = cases.groupby("case").sample(PROTO_N, random_state=1).id.tolist()
-    if "--all" in sys.argv:  # evaluation on every doline
-        pick = cases.id.tolist()
-    for extra in [cases[cases["type"] == "cave"], cases[cases.multi == "yes"]]:
-        if not set(extra.id) & set(pick):
-            pick.append(int(extra.id.iloc[0]))
+def boundary_distance(a, b, step: float = 0.1) -> float:
+    """Mean distance between two outlines (m), averaged both ways."""
+
+    def one_way(p, q):
+        line = p.boundary
+        return np.mean([q.boundary.distance(line.interpolate(t))
+                        for t in np.arange(0, line.length, step)])  # fmt: skip
+
+    return 0.5 * (one_way(a, b) + one_way(b, a))
+
+
+def compare(auto: dict, ref: gpd.GeoSeries) -> pd.DataFrame:
+    """Boundary distance, IoU and area ratio of the auto rims against reference outlines."""
+    rows = []
+    for i, h in ref.items():
+        a = auto.get(i)
+        if a is None or a.is_empty:
+            rows.append({"id": i, "bd_m": np.nan, "iou": 0.0, "ratio": np.nan})
+            continue
+        rows.append({"id": i, "bd_m": boundary_distance(a, h),
+                     "iou": a.intersection(h).area / a.union(h).area,
+                     "ratio": a.area / h.area})  # fmt: skip
+    return pd.DataFrame(rows)
+
+
+def run(pick: list[int], pts) -> tuple[dict, list, list, list]:
     cells = voronoi_polygons(MultiPoint(list(pts.geometry)), extend_to=pts.union_all().buffer(200))
     cell_of = {}
     for cell in cells.geoms:
         hit = pts[pts.within(cell)]
         if len(hit):
             cell_of[int(hit.id.iloc[0])] = cell
-    rims, closed, rays, rows = [], [], [], []
+    rims, closed, rays = {}, [], []
     with rasterio.open(DSM) as zs, rasterio.open(DEPTH) as ds:
         for pid in pick:
             seed = pts[pts.id == pid].geometry.iloc[0]
@@ -340,41 +341,53 @@ def main() -> None:
             poly, centre, n_ok, ray_list = auto_rim(z, d, tf, seed)
             rays += [{"id": pid, **r} for r in ray_list]
             if poly is not None:
-                poly = poly.intersection(cell_of[pid])
-                rims.append({"id": pid, "rays_found": n_ok, "rim_clear": n_ok >= RIM_CLEAR,
-                             "area_m2": poly.area, "geometry": poly})  # fmt: skip
+                rims[pid] = (poly.intersection(cell_of[pid]), n_ok)
             others = [g for i, g in zip(pts.id, pts.geometry, strict=True) if i != pid]
             co = closed_outline(d, tfd, seed, others)
             if co:
                 closed.append({"id": pid, "level_m": co[1], "depth_m": co[2], "volume_m3": co[3],
                                "area_m2": co[0].area, "geometry": co[0]})  # fmt: skip
-            h = hand.geometry[pid]
-            iou = poly.intersection(h).area / poly.union(h).area if poly is not None else np.nan
-            rows.append({"id": pid, "case": hand.case[pid], "conf": hand.confidence[pid],
-                         "multi": hand.multi[pid], "hand_m2": h.area,
-                         "auto_m2": poly.area if poly is not None else np.nan,
-                         "iou_rim": iou, "rays_found": n_ok,
-                         "closed_m2": co[0].area if co else np.nan})  # fmt: skip
-    t = pd.DataFrame(rows).sort_values(["case", "id"])
-    t["ratio"] = t.auto_m2 / t.hand_m2
+    return rims, closed, rays, pick
+
+
+def main() -> None:
+    pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS)
+    cases = gpd.read_file(REVIEW / f"rim_vs_lidar_{DATE}.gpkg", layer="rims")
+    hand = cases.set_index("id")
+    tr = gpd.read_file(TRACINGS, layer="tracings").to_crs(CRS).set_index("id").geometry
+    if "--all" in sys.argv:  # every doline
+        pick = cases.id.tolist()
+    else:
+        pick = cases.groupby("case").sample(PROTO_N, random_state=1).id.tolist()
+        pick += [i for i in tr.index if i not in pick]
+    rims, closed, rays, pick = run(pick, pts)
+    auto = {i: g for i, (g, _) in rims.items()}
+
+    ev = compare(auto, tr).set_index("id")
+    ev_hand = compare({i: hand.geometry[i] for i in tr.index}, tr).set_index("id")
+    print(f"against the {len(tr)} hillshade tracings (boundary distance m, IoU, area ratio):")
+    print(pd.concat({"auto": ev, "hand rim": ev_hand}, axis=1).round(2).to_string())
+    print(f"auto: mean boundary distance {ev.bd_m.mean():.2f} m (max {ev.bd_m.max():.2f}), "
+          f"median IoU {ev.iou.median():.2f}, median ratio {ev.ratio.median():.2f}")  # fmt: skip
+
+    vs_hand = compare(auto, hand.geometry[hand.index.isin(pick)]).merge(
+        cases[["id", "case", "confidence"]], on="id")  # fmt: skip
+    print(f"\nagainst the hand rims ({len(vs_hand)}): median boundary distance "
+          f"{vs_hand.bd_m.median():.2f} m, IoU {vs_hand.iou.median():.2f}, "
+          f"ratio {vs_hand.ratio.median():.2f}")  # fmt: skip
+    print(vs_hand.groupby("case")[["bd_m", "iou", "ratio"]].median().round(2).to_string())
+
+    out = gpd.GeoDataFrame(
+        [{"id": i, "rays_found": n, "rim_clear": n >= RIM_CLEAR, "area_m2": g.area, "geometry": g}
+         for i, (g, n) in rims.items()], crs=CRS)  # fmt: skip
+    out = out.merge(vs_hand[["id", "case", "bd_m", "iou"]], on="id", how="left")
     REVIEW.mkdir(parents=True, exist_ok=True)
-    gpd.GeoDataFrame(rims, crs=CRS).merge(t[["id", "case", "iou_rim"]], on="id").to_file(
-        OUT, layer="rim_auto", driver="GPKG")  # fmt: skip
+    out.to_file(OUT, layer="rim_auto", driver="GPKG")
     gpd.GeoDataFrame(closed, crs=CRS).to_file(OUT, layer="closed_auto", driver="GPKG")
     gpd.GeoDataFrame(rays, crs=CRS).to_file(OUT, layer="rays", driver="GPKG")
     cases[cases.id.isin(pick)].to_file(OUT, layer="hand", driver="GPKG")
-    if len(t) <= 30:
-        print(t.round(2).to_string(index=False))
-    else:
-        conf1 = t[t.conf == 1]
-        print(f"confidence 1 (n={len(conf1)}): median IoU {conf1.iou_rim.median():.2f}, "
-              f"ratio {conf1.ratio.median():.2f}")  # fmt: skip
-    print(
-        "\nmedian per case:\n",
-        t.groupby("case")[["iou_rim", "ratio", "rays_found"]].median().round(2),
-    )
-    print(f"\nall: median IoU {t.iou_rim.median():.2f}, area ratio {t.ratio.median():.2f}")
-    print(f"wrote {OUT}")
+    n_unclear = int((~out.rim_clear).sum())
+    print(f"{len(out)} rims of {len(pick)} points, {n_unclear} unclear; wrote {OUT}")
 
 
 if __name__ == "__main__":

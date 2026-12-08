@@ -10,13 +10,21 @@ Two outlines per point:
   ground. A plane, not a low-pass: subtracting a low-pass (local relief model)
   puts an artificial raised halo around every hollow and pushes the rim out
   (first prototype run, rims ~6x the hand rims).
-  From the lowest point within CENTRE_M of the seed, N_RAYS profiles run
-  outward. Walking out along each, the wall is where the relief rises
-  (slope >= MIN_WALL); the rim is the first point after it where the slope
-  stays below DROP x the steepest wall slope so far for SUSTAIN_M: the wall
-  flattens out = break of slope. Rays without a break are filled from their
-  neighbours; the outline is clipped to the point's Voronoi cell (half-way to
-  the next doline).
+  The centre is the lowest point within CENTRE_M of the mapped point, the end
+  of a downhill walk from there (DESCENT_M; points often sit on the inner
+  wall) or the bottom of the closed depression below the point, whichever
+  gives the most rays with a wall, as long as the rim contains the point.
+  N_RAYS profiles run outward. Walking out along each, the wall is where the
+  relief rises (slope >= MIN_WALL); the rim is the outer edge of the steep
+  band: the slope stays below DROP x the steepest wall slope (at the latest
+  below EDGE_SLOPE) for SUSTAIN_M, or the next wall starts. A ray that sinks
+  below the centre or meets no wall within WALL_GAP leaves through an open
+  side, as does one that jumps beyond JUMP x the median radius (a weak wall
+  missed, the next hollow found): no rim there, the outline closes with a
+  straight chord, as a hand rim would. The radii are smoothed by a robust
+  Fourier fit (HARMONICS); the outline is clipped to the point's Voronoi
+  cell (half-way to the next doline). rays_found < RIM_CLEAR: the hillshade
+  shows no clear rim on a third of the circumference, check by eye.
 - **Closed outline (spill level)**: the largest closed depression of the
   sink-filled DSM (make_depressions.py depth raster, levels every LEVEL_STEP)
   around the seed that contains no other mapped point. Points split basins.
@@ -62,12 +70,20 @@ MIN_R = 0.4  # m, no rim closer to the centre than this
 OUTLIER = (0.4, 2.0)  # a ray outside this x the median of its 7 neighbours is replaced
 MIN_WALL = 0.15  # relief slope (m/m, ~8.5 deg) that counts as a wall
 EDGE_SLOPE = np.tan(np.radians(25))  # ... but at the latest where it is below 25 deg
-DROP = 0.5  # rim where the slope has fallen to half the steepest wall slope
+DROP = 0.65  # rim where the slope has fallen to 65 % of the steepest wall slope
 RIM_AT = "edge"  # "bend": strongest bend, "fade": bend run out, "edge": end of steep band
 SHAPE = "fourier"  # "median": median filters; "fourier": smooth fit of HARMONICS
-HARMONICS = 4  # Fourier terms of the radius around the centre (shape prior)
+HARMONICS = 3  # Fourier terms of the radius around the centre (shape prior)
+OUT_MAD = 1.5  # rays further out than this x MAD off the fit are dropped
 FADE = 0.25  # the knick has run out when the curvature is below this share
 SUSTAIN_M = 0.4  # m, ... and stays there this long (boulder noise)
+OPEN_DROP = 0.1  # m, a ray sinking this far below the centre before a wall: open side
+WALL_GAP = 3.0  # m, ... as does one that has not met a wall by then
+DESCENT_M = 2.5  # m, farthest the centre walks downhill from the mapped point
+BOTTOM_M = 8.0  # m, farthest the centre may move to the bottom of the hollow
+RIM_CLEAR = 24  # rays with a wall (of N_RAYS) for a clear rim
+JUMP = 2.0  # rays beyond this x the median radius jumped to the next hollow: no rim
+RES = 0.2  # m, DSM grid
 LEVEL_STEP = 0.05  # m, levels for the closed outline
 PROTO_N = 4  # dolines per case in the prototype
 
@@ -107,6 +123,12 @@ def rim_radius(prof: np.ndarray) -> float:
     for k in range(1, len(g) - n):  # k = 0: edge of the gradient
         if not np.isfinite(prof[k + n]):
             return np.nan
+        if (
+            k_peak is None
+            and gmax < MIN_WALL
+            and (prof[k] < prof[0] - OPEN_DROP or k * STEP > WALL_GAP)
+        ):
+            return np.nan  # open side: downhill / no wall, the outline closes with a chord
         if k * STEP < MIN_R:
             gmax = max(gmax, g[k])
             continue
@@ -134,26 +156,11 @@ def rim_radius(prof: np.ndarray) -> float:
     return np.nan
 
 
-def fill_circular(r: np.ndarray) -> np.ndarray:
-    """Fill NaN radii from the neighbouring rays, replace outliers (single rays far
-    off their neighbours: spikes in or out) by the median of 7, then a median of 3."""
-    ok = np.isfinite(r)
-    if ok.sum() < 3:
-        return r
-    idx = np.arange(len(r))
-    r = np.interp(idx, idx[ok], r[ok], period=len(r))
-    for _ in range(3):
-        local = np.median(np.stack([np.roll(r, k) for k in range(-3, 4)]), axis=0)
-        bad = (r < OUTLIER[0] * local) | (r > OUTLIER[1] * local)
-        if not bad.any():
-            break
-        r = np.where(bad, local, r)
-    return np.median(np.stack([np.roll(r, -1), r, np.roll(r, 1)]), axis=0)
-
-
 def fourier_fit(r: np.ndarray) -> np.ndarray:
     """Smooth closed shape through the radii: least-squares Fourier series of
-    HARMONICS terms, refitted without rays more than 2.5 MAD off (spikes)."""
+    HARMONICS terms, refitted without rays more than 2.5 MAD inside or OUT_MAD
+    outside the fit (spikes; outward is stricter: a ray that missed a weak wall
+    runs on to the next hollow, the reverse hardly happens)."""
     ang = np.linspace(0, 2 * np.pi, len(r), endpoint=False)
     cols = [np.ones_like(ang)]
     for h in range(1, HARMONICS + 1):
@@ -165,50 +172,117 @@ def fourier_fit(r: np.ndarray) -> np.ndarray:
         fit = a @ coef
         res = np.where(np.isfinite(r), r - fit, np.inf)
         mad = np.median(np.abs(res[keep])) * 1.4826 + 0.05
-        new = np.abs(res) < 2.5 * mad
+        new = (res > -2.5 * mad) & (res < OUT_MAD * mad)
         if (new == keep).all() or new.sum() < 2 * HARMONICS + 3:
             break
         keep = new
     return np.maximum(fit, MIN_R)
 
 
-def auto_rim(z, tf, seed: Point):
-    res = tf.a
-    zs = smooth(z, SMOOTH_M / res)
-    gy, gx = np.gradient(smooth(z, REGIONAL_M / res), res)  # per m, rows run south
+def shape_radii(r: np.ndarray) -> np.ndarray:
+    """Smooth the found radii; rays without a rim (open sides) stay NaN, so the
+    outline closes with a straight chord across the gap, like a hand rim does."""
+    r = np.where(r > JUMP * np.nanmedian(r), np.nan, r) if np.isfinite(r).any() else r
+    ok = np.isfinite(r)
+    if ok.sum() < 3:
+        return r
+    angs = np.linspace(0, 2 * np.pi, len(r), endpoint=False)
+    gaps = np.diff(np.r_[angs[ok], angs[ok][0] + 2 * np.pi])
+    if SHAPE == "fourier" and ok.sum() >= 2 * HARMONICS + 3 and gaps.max() <= np.pi / 2:
+        return np.where(ok, fourier_fit(r), np.nan)
+    v = r[ok]  # few rays or wide gaps: robust running median over the found ones
+    for _ in range(3):
+        local = np.median(np.stack([np.roll(v, k) for k in range(-2, 3)]), axis=0)
+        v = np.where((v < OUTLIER[0] * local) | (v > OUTLIER[1] * local), local, v)
+    out = np.full_like(r, np.nan)
+    out[ok] = np.median(np.stack([np.roll(v, -1), v, np.roll(v, 1)]), axis=0) if len(v) >= 3 else v
+    return out
+
+
+def depression_bottom(d, near) -> tuple[int, int] | None:
+    """Deepest pixel of the part of the closed depression that lies below the
+    mapped point (sink-fill depth >= the point's depth - 0.1 m, connected)."""
+    dd = np.nan_to_num(d)
+    d0 = dd[near].max()
+    if d0 < LEVEL_STEP:
+        return None
+    m = dd >= max(d0 - 0.1, 0.02)
+    lab, _ = ndimage.label(m)
+    comp = lab == np.bincount(lab[near & m]).argmax()
+    return np.unravel_index(np.argmax(np.where(comp, dd, -1)), dd.shape)
+
+
+def descend(rel, rc: int, cc: int) -> tuple[int, int]:
+    """Steepest descent from (rc, cc) to the local minimum, at most DESCENT_M away:
+    the points are often set on the inner wall, not at the bottom."""
+    r0, c0 = rc, cc
+    while True:
+        win = rel[rc - 1 : rc + 2, cc - 1 : cc + 2]
+        dr, dc = np.unravel_index(np.nanargmin(win), win.shape)
+        if (dr, dc) == (1, 1) or np.hypot(rc + dr - 1 - r0, cc + dc - 1 - c0) * RES > DESCENT_M:
+            return rc, cc
+        rc, cc = rc + dr - 1, cc + dc - 1
+
+
+def radial_rim(rel, rc: int, cc: int) -> np.ndarray:
+    s = np.arange(0, R_MAX, STEP)
+    out = []
+    for ang in np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False):
+        cols, rows = cc + s * np.cos(ang) / RES, rc - s * np.sin(ang) / RES
+        prof = ndimage.map_coordinates(rel, [rows, cols], order=1, cval=np.nan)
+        out.append(rim_radius(prof))
+    return np.array(out)
+
+
+def auto_rim(z, d, tf, seed: Point):
+    """Rim around the mapped point; z (DSM) and d (sink-fill depth) on the same grid."""
+    zs = smooth(z, SMOOTH_M / RES)
+    gy, gx = np.gradient(smooth(z, REGIONAL_M / RES), RES)  # per m, rows run south
     c0, r0 = ~tf * (seed.x, seed.y)
     yy, xx = np.mgrid[0 : zs.shape[0], 0 : zs.shape[1]]
     i, j = int(r0), int(c0)
-    rel = zs - (gx[i, j] * (xx - j) + gy[i, j] * (yy - i)) * res  # regional plane removed
-    # centre: lowest point within CENTRE_M of the mapped point (the points sit
-    # 0.2-0.4 m from the hand-rim centroid; a wider search jumps out of small
-    # dolines on steep slopes, the point itself can sit on the inner wall)
-    near = np.hypot(xx + 0.5 - c0, yy + 0.5 - r0) <= CENTRE_M / res
+    rel = zs - (gx[i, j] * (xx - j) + gy[i, j] * (yy - i)) * RES  # regional plane removed
+    # centre candidates: the lowest point within CENTRE_M of the mapped point,
+    # the end of a downhill walk from there (points are often set on the inner
+    # wall) and the bottom of the closed depression below the point. The rim
+    # with the most rays that meet a wall wins, among those that contain the
+    # mapped point (else the centre has slipped into a neighbouring hollow).
+    near = np.hypot(xx + 0.5 - c0, yy + 0.5 - r0) <= CENTRE_M / RES
     rc, cc = np.unravel_index(np.argmin(np.where(near & np.isfinite(rel), rel, np.inf)), rel.shape)
-    s = np.arange(0, R_MAX, STEP) / res
-    radii, rays = [], []
-    for ang in np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False):
-        cols, rows = cc + s * np.cos(ang), rc - s * np.sin(ang)
-        prof = ndimage.map_coordinates(rel, [rows, cols], order=1, cval=np.nan)
-        radii.append(rim_radius(prof))
-    radii = np.array(radii)
-    n_ok = int(np.isfinite(radii).sum())
-    r = (
-        fourier_fit(radii)
-        if SHAPE == "fourier" and n_ok >= 2 * HARMONICS + 3
-        else fill_circular(radii)
-    )
+    cands = [(rc, cc), descend(rel, rc, cc)]
+    bottom = depression_bottom(d, near)
+    if bottom is not None and np.hypot(bottom[0] - rc, bottom[1] - cc) * RES <= BOTTOM_M:
+        cands.append(bottom)
+    best = None
+    for k, ctr in enumerate(dict.fromkeys((int(r), int(c)) for r, c in cands)):
+        res = outline(radial_rim(rel, *ctr), tf, *ctr)
+        if k and (res[0] is None or not res[0].contains(seed)):
+            continue
+        if best is None or res[2] > best[2]:
+            best = res
+    return best
+
+
+def outline(radii: np.ndarray, tf, rc: int, cc: int):
+    """Polygon from the rim radii around pixel (rc, cc); open sides close with chords."""
     cx, cy = tf * (cc + 0.5, rc + 0.5)
     angs = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
+    r = shape_radii(radii)
+    n_ok = int(np.isfinite(r).sum())  # rays with a usable rim
+    rays = []
     for a, rr, raw in zip(angs, r, radii, strict=True):
+        rr = rr if np.isfinite(rr) else 0.0
         end = (cx + rr * np.cos(a), cy + rr * np.sin(a))
         rays.append({"found": bool(np.isfinite(raw)), "geometry": LineString([(cx, cy), end])})
-    if not np.all(np.isfinite(r)):
+    ok = np.isfinite(r)
+    if ok.sum() < 3:
         return None, Point(cx, cy), n_ok, rays
-    poly = Polygon(
-        [(cx + rr * np.cos(a), cy + rr * np.sin(a)) for a, rr in zip(angs, r, strict=True)]
-    )
-    return poly.buffer(0), Point(cx, cy), n_ok, rays
+    verts = [(cx + rr * np.cos(a), cy + rr * np.sin(a))
+             for a, rr in zip(angs[ok], r[ok], strict=True)]  # fmt: skip
+    gaps = np.diff(np.r_[angs[ok], angs[ok][0] + 2 * np.pi])
+    if gaps.max() > np.pi:  # open over more than half: the centre is on the outline
+        verts.insert(int(gaps.argmax()) + 1, (cx, cy))
+    return Polygon(verts).buffer(0), Point(cx, cy), n_ok, rays
 
 
 def closed_outline(d, tf, seed: Point, others: list[Point]):
@@ -262,12 +336,13 @@ def main() -> None:
         for pid in pick:
             seed = pts[pts.id == pid].geometry.iloc[0]
             z, tf = read_window(zs, seed.x, seed.y, HALF_M)
-            poly, centre, n_ok, ray_list = auto_rim(z, tf, seed)
+            d, tfd = read_window(ds, seed.x, seed.y, HALF_M)
+            poly, centre, n_ok, ray_list = auto_rim(z, d, tf, seed)
             rays += [{"id": pid, **r} for r in ray_list]
             if poly is not None:
                 poly = poly.intersection(cell_of[pid])
-                rims.append({"id": pid, "rays_found": n_ok, "area_m2": poly.area, "geometry": poly})
-            d, tfd = read_window(ds, seed.x, seed.y, HALF_M)
+                rims.append({"id": pid, "rays_found": n_ok, "rim_clear": n_ok >= RIM_CLEAR,
+                             "area_m2": poly.area, "geometry": poly})  # fmt: skip
             others = [g for i, g in zip(pts.id, pts.geometry, strict=True) if i != pid]
             co = closed_outline(d, tfd, seed, others)
             if co:

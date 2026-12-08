@@ -57,10 +57,14 @@ HALF_M = 45.0  # m, half width of the processing window
 N_RAYS = 36
 R_MAX = 20.0  # m, longest profile
 STEP = 0.2  # m, sample spacing along a profile
-CENTRE_M = 2.0  # m, search radius for the lowest point around the seed
+CENTRE_M = 0.5  # m, the centre is the lowest point this close to the mapped point
+MIN_R = 0.4  # m, no rim closer to the centre than this
+OUTLIER = (0.4, 2.0)  # a ray outside this x the median of its 7 neighbours is replaced
 MIN_WALL = 0.15  # relief slope (m/m, ~8.5 deg) that counts as a wall
 DROP = 0.5  # rim where the slope has fallen to half the steepest wall slope
-RIM_AT = "bend"  # "bend": at the strongest bend, "fade": where it has run out
+RIM_AT = "edge"  # "bend": strongest bend, "fade": bend run out, "edge": end of steep band
+SHAPE = "fourier"  # "median": median filters; "fourier": smooth fit of HARMONICS
+HARMONICS = 4  # Fourier terms of the radius around the centre (shape prior)
 FADE = 0.25  # the knick has run out when the curvature is below this share
 SUSTAIN_M = 0.4  # m, ... and stays there this long (boulder noise)
 LEVEL_STEP = 0.05  # m, levels for the closed outline
@@ -99,14 +103,19 @@ def rim_radius(prof: np.ndarray) -> float:
     c = np.gradient(g, STEP)
     n = max(int(SUSTAIN_M / STEP), 1)
     gmax, k_peak, k_conv = 0.0, None, None
-    for k in range(len(g) - n):
+    for k in range(1, len(g) - n):  # k = 0: edge of the gradient
         if not np.isfinite(prof[k + n]):
             return np.nan
+        if k * STEP < MIN_R:
+            gmax = max(gmax, g[k])
+            continue
         if g[k] >= gmax:  # still climbing the wall
             gmax = g[k]
             if gmax >= MIN_WALL:
                 k_peak, k_conv = k, k
             continue
+        if k_peak is None and gmax >= MIN_WALL:  # steepest part was inside MIN_R
+            k_peak, k_conv = k, k
         if k_peak is None:
             continue
         if c[k] < c[k_conv]:
@@ -115,6 +124,8 @@ def rim_radius(prof: np.ndarray) -> float:
         faded = c[k_conv] < 0 and k > k_conv and c[k] > FADE * c[k_conv]
         if faded and RIM_AT == "bend":
             return k_conv * STEP
+        if RIM_AT == "edge":  # outer edge of the steep band (the dark ring)
+            faded = False
         rising = g[k] > g[k - 1] + 0.02 and g[k - 1] < 0.8 * gmax
         if halved or faded or rising:
             return k * STEP
@@ -122,13 +133,41 @@ def rim_radius(prof: np.ndarray) -> float:
 
 
 def fill_circular(r: np.ndarray) -> np.ndarray:
-    """Fill NaN radii from the neighbouring rays, then a circular median of 3."""
+    """Fill NaN radii from the neighbouring rays, replace outliers (single rays far
+    off their neighbours: spikes in or out) by the median of 7, then a median of 3."""
     ok = np.isfinite(r)
     if ok.sum() < 3:
         return r
     idx = np.arange(len(r))
     r = np.interp(idx, idx[ok], r[ok], period=len(r))
+    for _ in range(3):
+        local = np.median(np.stack([np.roll(r, k) for k in range(-3, 4)]), axis=0)
+        bad = (r < OUTLIER[0] * local) | (r > OUTLIER[1] * local)
+        if not bad.any():
+            break
+        r = np.where(bad, local, r)
     return np.median(np.stack([np.roll(r, -1), r, np.roll(r, 1)]), axis=0)
+
+
+def fourier_fit(r: np.ndarray) -> np.ndarray:
+    """Smooth closed shape through the radii: least-squares Fourier series of
+    HARMONICS terms, refitted without rays more than 2.5 MAD off (spikes)."""
+    ang = np.linspace(0, 2 * np.pi, len(r), endpoint=False)
+    cols = [np.ones_like(ang)]
+    for h in range(1, HARMONICS + 1):
+        cols += [np.cos(h * ang), np.sin(h * ang)]
+    a = np.stack(cols, axis=1)
+    keep = np.isfinite(r)
+    for _ in range(3):
+        coef, *_ = np.linalg.lstsq(a[keep], r[keep], rcond=None)
+        fit = a @ coef
+        res = np.where(np.isfinite(r), r - fit, np.inf)
+        mad = np.median(np.abs(res[keep])) * 1.4826 + 0.05
+        new = np.abs(res) < 2.5 * mad
+        if (new == keep).all() or new.sum() < 2 * HARMONICS + 3:
+            break
+        keep = new
+    return np.maximum(fit, MIN_R)
 
 
 def auto_rim(z, tf, seed: Point):
@@ -139,9 +178,11 @@ def auto_rim(z, tf, seed: Point):
     yy, xx = np.mgrid[0 : zs.shape[0], 0 : zs.shape[1]]
     i, j = int(r0), int(c0)
     rel = zs - (gx[i, j] * (xx - j) + gy[i, j] * (yy - i)) * res  # regional plane removed
-    # centre: the mapped point (it sits 0.2-0.4 m from the hand-rim centroid; the
-    # lowest point nearby jumps out of small dolines on steep slopes)
-    rc, cc = r0 - 0.5, c0 - 0.5
+    # centre: lowest point within CENTRE_M of the mapped point (the points sit
+    # 0.2-0.4 m from the hand-rim centroid; a wider search jumps out of small
+    # dolines on steep slopes, the point itself can sit on the inner wall)
+    near = np.hypot(xx + 0.5 - c0, yy + 0.5 - r0) <= CENTRE_M / res
+    rc, cc = np.unravel_index(np.argmin(np.where(near & np.isfinite(rel), rel, np.inf)), rel.shape)
     s = np.arange(0, R_MAX, STEP) / res
     radii, rays = [], []
     for ang in np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False):
@@ -150,7 +191,11 @@ def auto_rim(z, tf, seed: Point):
         radii.append(rim_radius(prof))
     radii = np.array(radii)
     n_ok = int(np.isfinite(radii).sum())
-    r = fill_circular(radii)
+    r = (
+        fourier_fit(radii)
+        if SHAPE == "fourier" and n_ok >= 2 * HARMONICS + 3
+        else fill_circular(radii)
+    )
     cx, cy = tf * (cc + 0.5, rc + 0.5)
     angs = np.linspace(0, 2 * np.pi, N_RAYS, endpoint=False)
     for a, rr, raw in zip(angs, r, radii, strict=True):

@@ -4,7 +4,9 @@ Run before starting a new epoch and after editing the Aug 2025 reference:
 
     uv run python scripts/check_mapping_data.py
 
-Read-only; prints every problem it finds. EPSG:32632 throughout. Checks:
+Read-only; prints every problem it finds. Sub-pit rims (`sub_pit` = yes, final
+Aug 2025 mapping) share the id of their multi rim and are only checked for that.
+EPSG:32632 throughout. Checks:
 ids (unique, every rim/opening has a point, every point a rim in every
 epoch), cave and multi flags equal to the point's, geometry validity, Aug 2025
 fields (changed = n.a., snow set), snow-filled rims (changed = n.a.,
@@ -29,6 +31,11 @@ def report(title: str, items) -> None:
 def main() -> None:
     pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS)
     rims = gpd.read_file(MANUAL / "sinkhole_polygons.gpkg", layer="sinkholes").to_crs(CRS)
+    if "sub_pit" in rims:  # sub-pits share their multi rim's id; checked separately
+        subs = rims[rims.sub_pit == "yes"]
+        rims = rims[rims.sub_pit != "yes"]
+        multi_ids = set(rims.id[rims.multi == "yes"])
+        report("sub-pits not under a multi rim", sorted(set(subs.id) - multi_ids))
     opn = gpd.read_file(MANUAL / "sinkhole_openings.gpkg", layer="openings").to_crs(CRS)
     p = pts.set_index("id")
     print(f"{len(pts)} points, rims per epoch {rims.epoch.value_counts().sort_index().to_dict()}, "
@@ -41,7 +48,8 @@ def main() -> None:
     report("rims without point", sorted(set(rims.id) - set(p.index)))
     for ep, e in rims.groupby("epoch"):
         report(f"points without rim in {ep}", sorted(set(p.index) - set(e.id)))
-    for col in ["type", "multi"]:
+    report("rims < 0.5 m2", rims.loc[rims.area < 0.5, ["id", "epoch"]].values.tolist())
+    for col in [c for c in ("type", "multi") if c in rims]:
         bad = rims[rims[col] != rims.id.map(p[col])]
         report(f"rim {col} differs from point", bad[["id", "epoch"]].values.tolist())
     bad = rims[~rims.is_valid | (rims.geom_type != "Polygon")]

@@ -44,6 +44,7 @@ from qgis.core import (
     QgsRasterShader,
     QgsRendererCategory,
     QgsSingleBandPseudoColorRenderer,
+    QgsSingleSymbolRenderer,
     QgsVectorFileWriter,
     QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
@@ -65,23 +66,39 @@ TRACINGS = ROOT / "data" / "manual" / "rim_tracings.gpkg"
 TRACING_LAYER = "Schummerungs-Umrisse (Referenz)"
 SAMPLE_LAYER = "Validierungs-Stichprobe (20 Dolinen)"
 CAND_LAYER = "Dolinen-Kandidaten aus dem Gelaende (ohne Punkte)"
+ROUND_LAYER = "Vergleich 1. Runde -> final (status)"
 TRACING_BASIS = "Schummerung multidirektional Aug 2025 (mean of 6 azimuths)"
 OPENINGS = ROOT / "data" / "manual" / "sinkhole_openings.gpkg"
 OPENING_LAYER = "Oeffnungen (alle Epochen)"
 REF_RIMS = ROOT / "data" / "processed" / "reference_rims_lidar.gpkg"  # make_reference_rims.py
 GRID = ROOT / "data" / "manual" / "mapping_grid.gpkg"  # scripts/make_mapping_grid.py
 GRID_LAYER = "Suchraster 100 m (done abhaken)"
-# empty copy for re-mapping Aug 2025 from the LiDAR (scripts/make_lidar_remap.py)
-REMAP = ROOT / "data" / "manual" / "lidar_remap"
-REMAP_LAYERS = {  # layer name: (file, layer in the file)
-    "Neu LiDAR: Dolinen-Punkte": ("sinkhole_points.gpkg", "sinkhole_points"),
-    "Neu LiDAR: Raender Aug 2025": ("sinkhole_polygons.gpkg", "sinkholes"),
-    "Neu LiDAR: Oeffnungen Aug 2025": ("sinkhole_openings.gpkg", "openings"),
-    "Neu LiDAR: Suchraster (done abhaken)": ("mapping_grid.gpkg", "grid"),
-}
-REMAP_SOURCE = "LiDAR hillshade"
-REMAP_COLOR = QColor(170, 0, 255)  # violet, apart from the red of the first mapping
+# Since 2026-12-09 data/manual/ holds the final Aug 2025 re-mapping (LiDAR + RGB,
+# scripts/link_remap_ids.py); the first round, incl. its Oct 2024 / Jun 2025 /
+# Aug 2026 rims, is archived read-only in data/manual/first_round/.
+FIRST = ROOT / "data" / "manual" / "first_round"
+FIRST_LAYERS = {  # layer name: (file, layer, subset epoch or None)
+    "1. Runde: Dolinen-Punkte": ("sinkhole_points.gpkg", "sinkhole_points", None),
+    **{f"1. Runde: Raender {lab}": ("sinkhole_polygons.gpkg", "sinkholes", ep)
+       for lab, ep in {"Aug 2025": "2025-08-20", "Okt 2024": "2024-10-25",
+                       "Jun 2025": "2025-06-04", "Aug 2026": "2026-08-27"}.items()},
+    "1. Runde: Oeffnungen": ("sinkhole_openings.gpkg", "openings", None),
+    "1. Runde: Suchraster": ("mapping_grid.gpkg", "grid", None),
+}  # fmt: skip
+FIRST_COLOR = QColor(130, 130, 130)
+SUB_PIT = {"color": "0,0,0,0", "outline_color": "230,30,30", "outline_width": "0.3",
+           "outline_style": "dot"}  # fmt: skip
+LIDAR_ONLY = "LiDAR hillshade"  # rims north of the ortho coverage
+ROUNDS = ROOT / "data" / "processed" / "review" / "mapping_rounds_20250820.gpkg"
 DROPPED_LAYERS = ["DOP 2003-09-04"]  # epoch dropped 2026-12-06
+GONE = ["/data/manual/lidar_remap/"]  # sources removed from the project (layers dropped)
+
+
+def first_src(file: str, layer: str, ep: str | None) -> str:
+    sub = f"|subset=\"epoch\" = '{ep}'" if ep else ""
+    return f"{FIRST / file}|layername={layer}{sub}"
+
+
 LIDAR_SOURCE = "UAV RGB + LiDAR hillshade"
 EPOCH_SOURCE = {"2026-08-27": "UAV RGB (Mavic 3M)"}  # rim source per epoch, else LIDAR_SOURCE
 UAV_EPOCHS = ["2024-10-25", "2025-06-04", "2025-08-20", "2026-08-27"]
@@ -92,7 +109,17 @@ DEPR = ROOT / "data" / "processed" / "depressions"
 REVIEW = ROOT / "data" / "processed" / "mapping_review.gpkg"
 CHECK = ROOT / "data" / "processed" / "review"  # outline prototype and checks
 GLACIAL = ROOT / "data" / "processed" / "glacial"
-DGK_VEC = ROOT / "data" / "raw" / "dgk25" / "dgk25_vector.gpkg"
+DGK_VEC = ROOT / "data" / "processed" / "geology" / "dgk25_vector.gpkg"  # clipped copy
+# layers whose file moved: old source -> new source (applied to the saved project)
+RELOCATE = {
+    **{f"{ROOT / 'data' / 'manual' / 'sinkhole_polygons.gpkg'}|layername=sinkholes"
+       f"|subset=\"epoch\" = '{ep}'": first_src("sinkhole_polygons.gpkg", "sinkholes", ep)
+       for ep in ("2024-10-25", "2025-06-04", "2026-08-27")},
+    f"{ROOT / 'data' / 'raw' / 'dgk25' / 'dgk25_vector.gpkg'}|layername=units":
+        f"{DGK_VEC}|layername=units",
+    f"{ROOT / 'data' / 'raw' / 'dgk25' / 'dgk25_vector.gpkg'}|layername=faults":
+        f"{DGK_VEC}|layername=faults",
+}  # fmt: skip
 UNITS_LAYER = "Gesteinseinheiten dGK25 (vektorisiert)"
 FAULTS_LAYER = "Stoerungen dGK25 (vektorisiert)"
 # unit -> fill colour (bedrock warm, Quaternary cover cool)
@@ -115,7 +142,7 @@ SOURCES = [
     "UAV RGB",
     "DOP20",
     "field",
-    REMAP_SOURCE,
+    LIDAR_ONLY,
 ]
 # not filled while mapping: kept in the files, hidden in the forms
 HIDDEN = ["fid", "genesis", "type_old", "type_basis", "year"]
@@ -132,9 +159,9 @@ CONFIDENCE_EXTENT = {
     "3 low: outline mostly approximate": 3,
 }
 MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "n.a."]}
-# one filtered, editable layer per epoch of the same polygon file
-EPOCH_LAYERS = {"Okt 2024": "2024-10-25", "Jun 2025": "2025-06-04",
-                "Aug 2025 (Referenz)": "2025-08-20", "Aug 2026": "2026-08-27"}  # fmt: skip
+# one filtered, editable layer per epoch of the same polygon file; only Aug 2025
+# until the other epochs are redone from the final Aug 2025 rims
+EPOCH_LAYERS = {"Aug 2025 (Referenz)": "2025-08-20"}
 # openings: one filtered layer per epoch being mapped (add epochs when they are due)
 OPENING_EPOCHS = {"Aug 2025": "2025-08-20"}
 # LfU Bayern digital geological map 1:25,000 (WMS, CC BY 4.0): "wms:<layer>" paths
@@ -161,11 +188,13 @@ OUTLINES = {
     "Gletscher Kleine Eiszeit (max., Rekonstruktion)": "0,90,200",
     "Gletscher 1892": "0,170,255",
     "Gletscher 1949-2025": "150,210,255",
+    "1. Runde: entfallene Raender": "255,0,0",
 }
 # review points: name -> marker colour
 REVIEW_POINTS = {
     "Punkte ohne Senke (> 5 m)": "255,140,0",
     "Alte Punkte ohne Treffer (> 10 m)": "0,200,0",
+    "Feld-Dolinen > 5 m vom naechsten Rand": "0,255,255",
 }
 
 # LiDAR epochs: (label, file date, suffix for the snow-covered June flight)
@@ -205,15 +234,17 @@ def lidar_group(lab: str, ep: str, snow: str) -> list:
 # groups. Layers are matched by source (Hanna renames layers) and moved to their
 # group on every run; layers not listed here end up in "9 Sonstiges".
 GROUPS = [
-    ("0 Neukartierung LiDAR (Aug 2025)", [
-        (name, f"{REMAP / f}|layername={lyr}", True) for name, (f, lyr) in REMAP_LAYERS.items()
+    ("0 Pruefung Neukartierung (Aug 2025)", [
+        (ROUND_LAYER, f"{ROUNDS}|layername=final_vs_first", False),
+        ("1. Runde: entfallene Raender", f"{ROUNDS}|layername=dropped", False),
+        ("Feld-Dolinen > 5 m vom naechsten Rand", f"{ROUNDS}|layername=field_far", True),
+        (CAND_LAYER, f"{CHECK / 'doline_candidates_20250820.gpkg'}|layername=candidates", False),
     ]),
-    ("0 Pruefung Umriss-Konzept (Aug 2025)", [
-        (TRACING_LAYER, f"{TRACINGS}|layername=tracings", True),
-        (SAMPLE_LAYER, f"{TRACINGS}|layername=validation_sample", True),
-        (CAND_LAYER, f"{CHECK / 'doline_candidates_20250820.gpkg'}|layername=candidates", True),
+    ("7 Archiv: Umriss-Methode (Aug 2025)", [
+        (TRACING_LAYER, f"{TRACINGS}|layername=tracings", False),
+        (SAMPLE_LAYER, f"{TRACINGS}|layername=validation_sample", False),
         ("Feld-Dolinen ohne kartierten Rand",
-         f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", True),
+         f"{CHECK / 'field_dolines_unmapped.gpkg'}|layername=field_dolines_unmapped", False),
         ("Prototyp: Rand automatisch (Knick)",
          f"{CHECK / 'outline_prototype_20250820.gpkg'}|layername=rim_auto", False),
         ("Prototyp: geschlossene Kontur (pro Punkt)",
@@ -284,13 +315,18 @@ GROUPS = [
         ("LoD95 Okt 2024 -> Aug 2025 [m]",
          ROOT / "data/processed/uncertainty_1m/lod95_20250820_20241025.tif", False),
     ]),
+    ("6 Erste Kartierung (Archiv, nur lesen)", [
+        (name, first_src(*spec), False) for name, spec in FIRST_LAYERS.items()
+    ]),
 ]  # fmt: skip
 EXPANDED = {"1 Kartierung", "1 Kartierung/Inventar (Punkte, Oeffnungen)",
             "1 Kartierung/Raender pro Epoche", "1 Kartierung/Oeffnungen pro Epoche",
             "3 LiDAR-Form (UAV)",
             "3 LiDAR-Form (UAV)/Aug 2025", "4 Bilder", "4 Bilder/Drohnen-Orthos"}  # fmt: skip
 OTHER = "9 Sonstiges (nicht im Builder)"
-OFF = {"Gletscher und Glazialmorphologie"}  # new groups that start unticked
+# new groups that start unticked
+OFF = {"Gletscher und Glazialmorphologie", "6 Erste Kartierung (Archiv, nur lesen)",
+       "7 Archiv: Umriss-Methode (Aug 2025)"}  # fmt: skip
 
 
 def setup_photos(layer: QgsVectorLayer) -> None:
@@ -417,21 +453,33 @@ def setup_sample(layer: QgsVectorLayer) -> None:
     layer.setReadOnly(True)
 
 
-def setup_remap(layer: QgsVectorLayer) -> None:
-    """Re-mapping layers: the styles of the first mapping, in violet (forms and
-    defaults follow in setup_type_dropdowns / setup_defaults)."""
+def setup_first(layer: QgsVectorLayer) -> None:
+    """First-round layers (archive): grey, read-only, so nothing lands there by mistake."""
     src = layer.source().lower()
     if src.endswith("layername=grid"):
         setup_grid(layer)
     elif src.endswith("layername=sinkhole_points"):
         setup_points(layer)
-        layer.renderer().symbol().setColor(REMAP_COLOR)
-    elif src.endswith("layername=openings"):
+        layer.renderer().symbol().setColor(FIRST_COLOR)
+    elif "layername=openings" in src:
         setup_openings(layer)
-        layer.renderer().symbol().symbolLayer(0).setStrokeColor(REMAP_COLOR)
+        layer.renderer().symbol().symbolLayer(0).setStrokeColor(FIRST_COLOR)
     else:
-        rim = {"color": "0,0,0,0", "outline_color": "170,0,255", "outline_width": "0.6"}
-        layer.renderer().setSymbol(QgsFillSymbol.createSimple(rim))
+        rim = {"color": "0,0,0,0", "outline_color": "130,130,130", "outline_width": "0.5",
+               "outline_style": "dash"}  # fmt: skip
+        layer.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple(rim)))
+    layer.setReadOnly(True)
+
+
+def setup_rounds(layer: QgsVectorLayer) -> None:
+    """Final rims coloured by their status against the first round (outline only)."""
+    colours = {"same": "120,120,120", "new": "0,200,80", "merged": "255,140,0",
+               "split": "0,150,255"}  # fmt: skip
+    cats = [QgsRendererCategory(k, QgsFillSymbol.createSimple(
+        {"color": "0,0,0,0", "outline_color": c, "outline_width": "0.7"}), k)
+        for k, c in colours.items()]  # fmt: skip
+    layer.setRenderer(QgsCategorizedSymbolRenderer("status", cats))
+    layer.setReadOnly(True)
 
 
 def setup_candidates(layer: QgsVectorLayer) -> None:
@@ -492,33 +540,23 @@ def setup_defaults(project: QgsProject) -> None:
         return next((lyr.id() for lyr in project.mapLayers().values()
                      if lyr.source().replace("\\", "/").lower().startswith(p)), None)  # fmt: skip
 
-    new_points = layer_id(REMAP / "sinkhole_points.gpkg")
-    near_new = f"array_first(overlay_nearest('{new_points}', \"id\", limit:=1, max_distance:=20))"
-    in_new_rim = (
-        f"array_first(overlay_intersects('{layer_id(REMAP / 'sinkhole_polygons.gpkg')}', \"id\"))"
-    )
+    points = layer_id(POINTS) or "Dolinen-Punkte"
+    # a rim takes the id of the point inside it (several inside: the first), else the nearest
+    rim_id = f"coalesce(array_first(overlay_contains('{points}', \"id\")), {near_id})"
     for layer in project.mapLayers().values():
         if layer.type() != 0:
             continue
         src = layer.source().replace("\\", "/").lower()
         f = layer.fields().indexOf
         values = {}
-        if src.startswith(str(REMAP).replace("\\", "/").lower()):  # re-mapping, Aug 2025 only
-            base = {"epoch": f"'{REF_EPOCH}'", "year": REF_EPOCH[:4], "source": f"'{REMAP_SOURCE}'"}
-            if "sinkhole_points.gpkg" in src:
-                values = base
-            elif "sinkhole_polygons.gpkg" in src:
-                values = {**base, "id": near_new, "snow": "'none'", "changed": "'n.a.'"}
-            elif "sinkhole_openings.gpkg" in src:
-                values = {**base, "id": f"coalesce({in_new_rim}, {near_new})"}
-        elif src.startswith(str(POINTS).replace("\\", "/").lower()):
+        if src.startswith(str(POINTS).replace("\\", "/").lower()):
             values = {"epoch": "'2025-08-20'", "year": "2025", "source": f"'{LIDAR_SOURCE}'"}
         elif src.startswith(str(POLYGONS).replace("\\", "/").lower()):
             ep = next((e for e in UAV_EPOCHS if e in layer.subsetString()), None)
             if ep:
                 source = EPOCH_SOURCE.get(ep, LIDAR_SOURCE)
                 values = {"epoch": f"'{ep}'", "year": ep[:4], "source": f"'{source}'"}
-                values["id"] = near_id
+                values["id"] = rim_id
                 if ep == REF_EPOCH:  # snow-free reference, nothing to compare against
                     values.update(snow="'none'", changed="'n.a.'")
         elif src.startswith(str(OPENINGS).replace("\\", "/").lower()) and layer.subsetString():
@@ -659,9 +697,9 @@ def setup_type_dropdowns(project: QgsProject) -> None:
     Only id (auto) and notes stay free text; fields not filled while mapping
     are hidden."""
     norm = lambda p: str(p).replace("\\", "/").lower()  # noqa: E731
-    points = (norm(POINTS), norm(REMAP / "sinkhole_points.gpkg"))
-    sources = points + tuple(norm(p) for p in (POLYGONS, OPENINGS, REMAP / "sinkhole_polygons.gpkg",
-                                               REMAP / "sinkhole_openings.gpkg"))  # fmt: skip
+    points = (norm(POINTS), norm(FIRST / "sinkhole_points.gpkg"))
+    sources = points + tuple(norm(p) for p in (POLYGONS, OPENINGS, FIRST / "sinkhole_polygons.gpkg",
+                                               FIRST / "sinkhole_openings.gpkg"))  # fmt: skip
     epochs = UAV_EPOCHS + DOP_EPOCHS
 
     def value_map(values):
@@ -677,6 +715,7 @@ def setup_type_dropdowns(project: QgsProject) -> None:
             "type": QgsEditorWidgetSetup("CheckBox", CAVE),
             "water_filled": QgsEditorWidgetSetup("CheckBox", YES_NO),
             "multi": QgsEditorWidgetSetup("CheckBox", YES_NO),
+            "sub_pit": QgsEditorWidgetSetup("CheckBox", YES_NO),
             "epoch": value_map(epochs),
             "source": value_map(SOURCES),
             "confidence": value_map(CONFIDENCE_POINTS if is_point else CONFIDENCE_EXTENT),
@@ -687,7 +726,8 @@ def setup_type_dropdowns(project: QgsProject) -> None:
             idx = layer.fields().indexOf(field)
             if idx >= 0:
                 layer.setEditorWidgetSetup(idx, widget)
-        for field, expr in [("type", "'no cave'"), ("water_filled", "'no'"), ("multi", "'no'")]:
+        for field, expr in [("type", "'no cave'"), ("water_filled", "'no'"), ("multi", "'no'"),
+                            ("sub_pit", "'no'")]:  # fmt: skip
             idx = layer.fields().indexOf(field)
             if idx >= 0 and not layer.defaultValueDefinition(idx).expression():
                 layer.setDefaultValueDefinition(idx, QgsDefaultValue(expr))
@@ -774,28 +814,65 @@ def setup_multi_style(project: QgsProject) -> None:
     from qgis.core import QgsRuleBasedRenderer
 
     polys = tuple(
-        str(f).replace("\\", "/").lower() for f in (POLYGONS, REMAP / "sinkhole_polygons.gpkg")
+        str(f).replace("\\", "/").lower() for f in (POLYGONS, FIRST / "sinkhole_polygons.gpkg")
     )
     srcs = polys + tuple(
-        str(f).replace("\\", "/").lower() for f in (POINTS, REMAP / "sinkhole_points.gpkg")
+        str(f).replace("\\", "/").lower() for f in (POINTS, FIRST / "sinkhole_points.gpkg")
     )
     for layer in project.mapLayers().values():
         src = layer.source().replace("\\", "/").lower()
         if layer.type() != 0 or not src.startswith(srcs) or layer.fields().indexOf("multi") < 0:
             continue
-        if isinstance(layer.renderer(), QgsRuleBasedRenderer):
-            continue
-        base = layer.renderer().symbol().clone()
-        multi = base.clone()
-        multi.setColor(QColor(255, 140, 0))
-        if src.startswith(polys):
-            multi.symbolLayer(0).setStrokeColor(QColor(255, 140, 0))
-            multi.symbolLayer(0).setStrokeStyle(Qt.DashLine)
-            multi.symbolLayer(0).setFillColor(QColor(0, 0, 0, 0))
-        rule = QgsRuleBasedRenderer.Rule(None)
-        rule.appendChild(QgsRuleBasedRenderer.Rule(multi, 0, 0, "\"multi\" = 'yes'", "multi"))
-        rule.appendChild(QgsRuleBasedRenderer.Rule(base, 0, 0, "ELSE", "einzeln"))
-        layer.setRenderer(QgsRuleBasedRenderer(rule))
+        if not isinstance(layer.renderer(), QgsRuleBasedRenderer):
+            wrap_multi(layer, src.startswith(polys))
+        root = layer.renderer().rootRule()
+        if layer.fields().indexOf("sub_pit") >= 0 and "sub-pit" not in [
+            r.label() for r in root.children()
+        ]:  # sibling of ELSE, so ELSE no longer draws sub-pits
+            sym = QgsFillSymbol.createSimple(SUB_PIT)
+            rule = QgsRuleBasedRenderer.Rule(sym, 0, 0, "\"sub_pit\" = 'yes'", "sub-pit")
+            root.insertChild(0, rule)
+
+
+def wrap_multi(layer: QgsVectorLayer, poly: bool) -> None:
+    """Single symbol -> rules: multi orange (dashed for rims), everything else as before."""
+    from qgis.core import QgsRuleBasedRenderer
+
+    base = layer.renderer().symbol().clone()
+    multi = base.clone()
+    multi.setColor(QColor(255, 140, 0))
+    if poly:
+        multi.symbolLayer(0).setStrokeColor(QColor(255, 140, 0))
+        multi.symbolLayer(0).setStrokeStyle(Qt.DashLine)
+        multi.symbolLayer(0).setFillColor(QColor(0, 0, 0, 0))
+    rule = QgsRuleBasedRenderer.Rule(None)
+    rule.appendChild(QgsRuleBasedRenderer.Rule(multi, 0, 0, "\"multi\" = 'yes'", "multi"))
+    rule.appendChild(QgsRuleBasedRenderer.Rule(base, 0, 0, "ELSE", "einzeln"))
+    layer.setRenderer(QgsRuleBasedRenderer(rule))
+
+
+def relocate(project: QgsProject) -> None:
+    """Point layers whose file moved at their new source (style, name and group are
+    kept); drop layers of sources that no longer exist (GONE)."""
+
+    def norm(src: str) -> str:
+        return src.replace("\\", "/").lower()
+
+    moves = {norm(k): v for k, v in RELOCATE.items()}
+    for layer in list(project.mapLayers().values()):
+        src = norm(layer.source())
+        if any(g in src for g in GONE):
+            project.removeMapLayer(layer.id())
+            print(f"  removed {src}")
+        elif src in moves:
+            layer.setDataSource(moves[src], layer.name(), layer.providerType())
+            print(f"  moved {layer.name()} -> {moves[src]}")
+            if FIRST.as_posix().lower() in norm(moves[src]):
+                setup_first(layer)
+    names = {norm(first_src(*spec)): name for name, spec in FIRST_LAYERS.items()}
+    for layer in project.mapLayers().values():  # archive layers keep a recognisable name
+        if norm(layer.source()) in names:
+            layer.setName(names[norm(layer.source())])
 
 
 def main() -> None:
@@ -806,6 +883,7 @@ def main() -> None:
         project.setCrs(QgsCoordinateReferenceSystem("EPSG:32632"))
     ensure_point_layer()
     ensure_openings_layer()
+    relocate(project)
 
     # skip layers already in the project by name *or* source (Hanna renames layers)
     def norm(src: str) -> str:
@@ -867,8 +945,10 @@ def main() -> None:
                 setup_sample(layer)
             if name == CAND_LAYER:
                 setup_candidates(layer)
-            if name in REMAP_LAYERS:
-                setup_remap(layer)
+            if name in FIRST_LAYERS:
+                setup_first(layer)
+            if name == ROUND_LAYER:
+                setup_rounds(layer)
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)

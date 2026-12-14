@@ -91,6 +91,15 @@ SUB_PIT = {"color": "0,0,0,0", "outline_color": "230,30,30", "outline_width": "0
 LIDAR_ONLY = "LiDAR hillshade"  # rims north of the ortho coverage
 ROUNDS = ROOT / "data" / "processed" / "review" / "mapping_rounds_20250820.gpkg"
 DROPPED_LAYERS = ["DOP 2003-09-04"]  # epoch dropped 2026-12-06
+# LiDAR change detection (lidar_change_detection.py): pair label -> file suffix
+CHANGE = ROOT / "data" / "processed" / "change_lidar"
+CHANGE_PAIRS = {"Okt 2024 -> Aug 2025": "20250820_20241025",
+                "Jun 2025 -> Aug 2025": "20250820_20250604",
+                "Okt 2024 -> Jun 2025": "20250604_20241025"}  # fmt: skip
+CHANGE_CLASSES = [(1, "200,200,200", "nicht beobachtbar (Schnee / kein Ortho)"),
+                  (2, "245,245,245", "keine nachweisbare Aenderung"),
+                  (3, "214,96,77", "signifikanter Verlust"),
+                  (4, "33,102,172", "signifikanter Gewinn")]  # fmt: skip
 GONE = ["/data/manual/lidar_remap/"]  # sources removed from the project (layers dropped)
 
 
@@ -115,11 +124,10 @@ REVIEW = ROOT / "data" / "processed" / "mapping_review.gpkg"
 CHECK = ROOT / "data" / "processed" / "review"  # outline prototype and checks
 GLACIAL = ROOT / "data" / "processed" / "glacial"
 DGK_VEC = ROOT / "data" / "processed" / "geology" / "dgk25_vector.gpkg"  # clipped copy
-# layers whose file moved: old source -> new source (applied to the saved project)
+# layers whose file moved: old source -> new source (applied to the saved project).
+# The epoch rim layers were moved once (2026-12-09) and are not listed: the main
+# file has those epochs again since 2026-12-14.
 RELOCATE = {
-    **{f"{ROOT / 'data' / 'manual' / 'sinkhole_polygons.gpkg'}|layername=sinkholes"
-       f"|subset=\"epoch\" = '{ep}'": first_src("sinkhole_polygons.gpkg", "sinkholes", ep)
-       for ep in ("2024-10-25", "2025-06-04", "2026-08-27")},
     f"{ROOT / 'data' / 'raw' / 'dgk25' / 'dgk25_vector.gpkg'}|layername=units":
         f"{DGK_VEC}|layername=units",
     f"{ROOT / 'data' / 'raw' / 'dgk25' / 'dgk25_vector.gpkg'}|layername=faults":
@@ -321,6 +329,12 @@ GROUPS = [
     ("5 Kontext/Schnee (Maske pro Bild)", [
         (f"Schnee {lab}", f"{SNOW}|layername=snow_{d}", False) for lab, d in SNOW_EPOCHS.items()
     ]),
+    ("5 Kontext/LiDAR-Aenderung (Klassen, Dolinen)", [
+        *[(f"Aenderung pro Doline {lab}", f"{CHANGE / 'lidar_change.gpkg'}|layername=dolines_{sfx}",
+           False) for lab, sfx in CHANGE_PAIRS.items()],
+        *[(f"Aenderungsklassen {lab}", CHANGE / f"class_{sfx}.tif", False)
+          for lab, sfx in CHANGE_PAIRS.items()],
+    ]),
     ("6 Erste Kartierung (Archiv, nur lesen)", [
         (name, first_src(*spec), False) for name, spec in FIRST_LAYERS.items()
     ]),
@@ -486,6 +500,15 @@ def setup_rounds(layer: QgsVectorLayer) -> None:
         for k, c in colours.items()]  # fmt: skip
     layer.setRenderer(QgsCategorizedSymbolRenderer("status", cats))
     layer.setReadOnly(True)
+
+
+def setup_change_classes(layer: QgsRasterLayer) -> None:
+    """Change classes as a palette; 0 (no data) transparent."""
+    from qgis.core import QgsPalettedRasterRenderer
+
+    classes = [QgsPalettedRasterRenderer.Class(v, QColor(*map(int, c.split(","))), lab)
+               for v, c, lab in CHANGE_CLASSES]  # fmt: skip
+    layer.setRenderer(QgsPalettedRasterRenderer(layer.dataProvider(), 1, classes))
 
 
 def setup_candidates(layer: QgsVectorLayer) -> None:
@@ -959,6 +982,8 @@ def main() -> None:
                 layer.renderer().setSymbol(QgsFillSymbol.createSimple({
                     "color": "0,200,255,90", "outline_color": "0,120,255",
                     "outline_width": "0.2"}))  # fmt: skip
+            if name.startswith("Aenderungsklassen"):
+                setup_change_classes(layer)
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)

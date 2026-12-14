@@ -159,9 +159,10 @@ CONFIDENCE_EXTENT = {
     "3 low: outline mostly approximate": 3,
 }
 MULTI_EPOCH = {"snow": ["none", "partial", "filled"], "changed": ["no", "yes", "n.a."]}
-# one filtered, editable layer per epoch of the same polygon file; only Aug 2025
-# until the other epochs are redone from the final Aug 2025 rims
-EPOCH_LAYERS = {"Aug 2025 (Referenz)": "2025-08-20"}
+# one filtered, editable layer per epoch of the same polygon file (other epochs:
+# copies of the final Aug 2025 rims, make_epoch_copies.py, 2026-12-14)
+EPOCH_LAYERS = {"Okt 2024": "2024-10-25", "Jun 2025": "2025-06-04",
+                "Aug 2025 (Referenz)": "2025-08-20", "Aug 2026": "2026-08-27"}  # fmt: skip
 # openings: one filtered layer per epoch being mapped (add epochs when they are due)
 OPENING_EPOCHS = {"Aug 2025": "2025-08-20"}
 # LfU Bayern digital geological map 1:25,000 (WMS, CC BY 4.0): "wms:<layer>" paths
@@ -235,10 +236,7 @@ def lidar_group(lab: str, ep: str, snow: str) -> list:
 # group on every run; layers not listed here end up in "9 Sonstiges".
 GROUPS = [
     ("0 Pruefung Neukartierung (Aug 2025)", [
-        (ROUND_LAYER, f"{ROUNDS}|layername=final_vs_first", False),
         ("1. Runde: entfallene Raender", f"{ROUNDS}|layername=dropped", False),
-        ("Feld-Dolinen > 5 m vom naechsten Rand", f"{ROUNDS}|layername=field_far", True),
-        (CAND_LAYER, f"{CHECK / 'doline_candidates_20250820.gpkg'}|layername=candidates", False),
     ]),
     ("7 Archiv: Umriss-Methode (Aug 2025)", [
         (TRACING_LAYER, f"{TRACINGS}|layername=tracings", False),

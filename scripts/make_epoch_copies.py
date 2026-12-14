@@ -10,7 +10,8 @@ genesis kept and epoch/year/source set. Two fields are added for the
 multi-epoch mapping (docs/mapping_protocol.md):
 - `snow`: none / partial / filled (empty on the copies, Hanna fills it)
 - `changed`: no on the copies until Hanna moves vertices (then yes);
-  n.a. on the reference epoch
+  n.a. on the reference epoch and on multi rims and sub-pits (outline too
+  approximate to track change)
 Ids that already have a polygon in an epoch are skipped, so running it twice
 or after hand-drawn test polygons does not duplicate anything.
 """
@@ -59,7 +60,8 @@ def main() -> None:
             new.SetField("year", int(epoch[:4]))
             new.SetField("source", source)
             new.SetFieldNull("snow")
-            new.SetField("changed", "no")
+            approx = "yes" in (f.GetField("multi"), f.GetField("sub_pit"))
+            new.SetField("changed", "n.a." if approx else "no")
             layer.CreateFeature(new)
             n += 1
         print(f"{epoch}: {n} copies")

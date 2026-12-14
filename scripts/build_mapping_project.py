@@ -105,6 +105,11 @@ UAV_EPOCHS = ["2024-10-25", "2025-06-04", "2025-08-20", "2026-08-27"]
 REF_EPOCH = "2025-08-20"  # Aug 2025 reference inventory
 DOP_EPOCHS = ["2006-07-02", "2009-09-01", "2012-07-27", "2015-07-01",
               "2018-09-11", "2020-07-08", "2022-06-12", "2024-07-30"]  # fmt: skip
+# snow masks per image epoch (make_snow_masks.py), polygons; label -> layer date
+SNOW = ROOT / "data" / "processed" / "snow" / "snow_masks.gpkg"
+SNOW_EPOCHS = {"Okt 2024": "20241025", "Jun 2025": "20250604", "Aug 2025": "20250820",
+               "Aug 2026": "20260827", **{f"DOP {d[:4]}": d.replace("-", "")
+                                          for d in DOP_EPOCHS}}  # fmt: skip
 DEPR = ROOT / "data" / "processed" / "depressions"
 REVIEW = ROOT / "data" / "processed" / "mapping_review.gpkg"
 CHECK = ROOT / "data" / "processed" / "review"  # outline prototype and checks
@@ -312,6 +317,9 @@ GROUPS = [
          ROOT / "data/processed/uncertainty_1m/lod95_20250820_20250604.tif", False),
         ("LoD95 Okt 2024 -> Aug 2025 [m]",
          ROOT / "data/processed/uncertainty_1m/lod95_20250820_20241025.tif", False),
+    ]),
+    ("5 Kontext/Schnee (Maske pro Bild)", [
+        (f"Schnee {lab}", f"{SNOW}|layername=snow_{d}", False) for lab, d in SNOW_EPOCHS.items()
     ]),
     ("6 Erste Kartierung (Archiv, nur lesen)", [
         (name, first_src(*spec), False) for name, spec in FIRST_LAYERS.items()
@@ -947,6 +955,10 @@ def main() -> None:
                 setup_first(layer)
             if name == ROUND_LAYER:
                 setup_rounds(layer)
+            if name.startswith("Schnee "):
+                layer.renderer().setSymbol(QgsFillSymbol.createSimple({
+                    "color": "0,200,255,90", "outline_color": "0,120,255",
+                    "outline_width": "0.2"}))  # fmt: skip
             if name.startswith("Lokales Relief"):
                 setup_lrm(layer)
             project.addMapLayer(layer, False)

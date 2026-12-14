@@ -9,8 +9,9 @@ but without importing the package, which isn't installed in QGIS's Python.
 Everything is EPSG:32632 on the common 20 cm grid, i.e. already aligned to the
 20250820 reference, so layers can be toggled against each other directly.
 Writes Master_Thesis/qgis/projects/kartierung.qgz (relative paths). If the
-project already exists it is only extended: layers whose name is not in it yet
-are added, everything else (styles, extent, own layers) stays as saved.
+project already exists, missing layers are NOT added back (Hanna removes what she
+does not need): pass layer names or name prefixes as arguments to add those, or
+"all". Styles, extent and own layers stay as saved.
 The older Zugspitze.qgz is left alone.
 The doline point layer (same fields as the polygon layer, auto-numbered id)
 and the opening layer (small polygons of the visible dark opening/core of a
@@ -22,6 +23,7 @@ are kept. Multi features (field `multi` = yes) are drawn orange.
 """
 
 import os
+import sys
 from pathlib import Path
 
 from qgis.core import (
@@ -904,7 +906,9 @@ def relocate(project: QgsProject) -> None:
             layer.setName(names[norm(layer.source())])
 
 
-def main() -> None:
+def main(add: list[str]) -> None:
+    """add: names (or name prefixes) of GROUPS layers to add if missing; "all" adds
+    every missing one. Default: add nothing, so layers Hanna removed stay removed."""
     project = QgsProject.instance()
     if OUT.exists():
         project.read(str(OUT))
@@ -925,6 +929,10 @@ def main() -> None:
         for name, path, visible in layers:
             path = str(path)
             if name in existing or norm(path) in existing:
+                continue
+            if not OUT.exists() or "all" in add:
+                pass
+            elif not any(name.startswith(a) for a in add):
                 continue
             vector = path.endswith((".gpkg", ".shp")) or "|layername=" in path
             if path.startswith("wms:"):
@@ -1005,5 +1013,5 @@ def main() -> None:
 if __name__ == "__main__":
     qgs = QgsApplication([], False)
     qgs.initQgis()
-    main()
+    main(sys.argv[1:])
     qgs.exitQgis()

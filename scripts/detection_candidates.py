@@ -7,6 +7,12 @@ model in detection_model.py ranks them. Run once per terrain source:
 
     uv run python scripts/detection_candidates.py uav     # Aug 2025 Terra LiDAR DSM
     uv run python scripts/detection_candidates.py public  # Bavarian DGM1 (1 m)
+    uv run python scripts/detection_candidates.py lidar_1m  # resolution sweep
+
+Resolution sweep (lidar_0.5m, lidar_1m, lidar_2m): the LiDAR DSM block-averaged
+to that cell size and bilinearly resampled back to the 20 cm grid, the same way
+the DGM1 reached it. Same sensor and date as "uav", same cell size as "public":
+the sweep separates the effect of resolution from sensor, date and processing.
 
 Both on the common 20 cm grid (EPSG:32632; the DGM1 is the co-registered,
 bilinearly resampled copy in interim/coregistered_20cm), so the public run uses
@@ -24,6 +30,8 @@ from concurrent.futures import ProcessPoolExecutor
 import geopandas as gpd
 import numpy as np
 import rasterio
+from affine import Affine
+from rasterio.warp import Resampling, reproject
 from shapely.geometry import Point
 from skimage.morphology import reconstruction
 
@@ -44,7 +52,10 @@ SOURCES = {
     ),
     "public": (GRID / "bavaria_dgm1.tif", OUT / "dgm1_depth.tif"),
 }
-WORKERS = 10
+SWEEP = {"lidar_0.5m": 0.5, "lidar_1m": 1.0, "lidar_2m": 2.0}  # m, cell size
+for _k in SWEEP:
+    SOURCES[_k] = (OUT / f"{_k}_dsm.tif", OUT / f"{_k}_depth.tif")
+WORKERS = int(__import__("os").environ.get("DET_WORKERS", 10))
 
 
 def sink_depth_raster(dsm, out) -> None:
@@ -63,6 +74,26 @@ def sink_depth_raster(dsm, out) -> None:
     prof.update(dtype="float32", nodata=-9999.0, compress="deflate", predictor=3)
     with rasterio.open(out, "w", **prof) as dst:
         dst.write(d, 1)
+
+
+def coarsened_dsm(cell: float, out) -> None:
+    """LiDAR DSM averaged to `cell` m, then bilinear back onto the 20 cm grid."""
+    with rasterio.open(SOURCES["uav"][0]) as src:
+        z = src.read(1, masked=True).astype("float32").filled(np.nan)
+        prof, tf, crs = src.profile, src.transform, src.crs
+    k = cell / tf.a
+    shp = (int(np.ceil(z.shape[0] / k)), int(np.ceil(z.shape[1] / k)))
+    ctf = tf * Affine.scale(k)
+    zc = np.full(shp, np.nan, "float32")
+    reproject(z, zc, src_transform=tf, src_crs=crs, dst_transform=ctf, dst_crs=crs,
+              src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.average)  # fmt: skip
+    back = np.full(z.shape, np.nan, "float32")
+    reproject(zc, back, src_transform=ctf, src_crs=crs, dst_transform=tf, dst_crs=crs,
+              src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.bilinear)  # fmt: skip
+    back[~np.isfinite(z)] = np.nan  # no data where the original had none
+    prof.update(dtype="float32", nodata=np.nan, compress="deflate", predictor=3)
+    with rasterio.open(out, "w", **prof) as dst:
+        dst.write(back, 1)
 
 
 def outline_chunk(args) -> list[tuple]:
@@ -84,6 +115,8 @@ def outline_chunk(args) -> list[tuple]:
 def main(source: str) -> None:
     dsm, depth_path = SOURCES[source]
     OUT.mkdir(parents=True, exist_ok=True)
+    if source in SWEEP and not dsm.exists():
+        coarsened_dsm(SWEEP[source], dsm)
     if not depth_path.exists():
         sink_depth_raster(dsm, depth_path)
     with rasterio.open(dsm) as src:
@@ -92,6 +125,7 @@ def main(source: str) -> None:
     rel = dc.residual_relief(z)
     del z
     s = dc.seeds(rel, tf)
+    del rel  # free memory before the workers start
     with ProcessPoolExecutor(WORKERS) as ex:
         parts = ex.map(outline_chunk, [(dsm, depth_path, s[i::WORKERS]) for i in range(WORKERS)])
         found = [r for part in parts for r in part]
@@ -99,6 +133,8 @@ def main(source: str) -> None:
                           for x, y, w, p in found], crs=CRS)  # fmt: skip
     c = dc.drop_nested(c)
     n_hollows = len(c)
+    with rasterio.open(dsm) as src:
+        rel = dc.residual_relief(src.read(1, masked=True).astype("float32").filled(np.nan))
     with rasterio.open(depth_path) as src:
         depth = src.read(1, masked=True).astype("float32").filled(0.0)
     c = dc.measure(c, rel, depth, tf)

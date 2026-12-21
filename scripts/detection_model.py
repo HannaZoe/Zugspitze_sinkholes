@@ -3,42 +3,57 @@
 RQ1 (second part): how far can the dolines be detected with multi-sensor remote
 sensing, and what is left with public data only?
 
-Input: the candidates of detection_candidates.py (every hollow; uav = Aug 2025
-Terra LiDAR DSM, public = Bavarian DGM1), labelled by the final Aug 2025
-inventory (189 dolines, mapped_id).
+Input: the candidates of detection_candidates.py, labelled by the final Aug
+2025 inventory (189 dolines, mapped_id). Sources:
+- uav: Aug 2025 Terra LiDAR DSM (20 cm) + photogrammetric RGB DSM + RGB ortho
+- public: Bavarian DGM1 (1 m) + DOP20 (2024-07-30)
+- lidar_0.5m / lidar_1m / lidar_2m (resolution sweep): the LiDAR DSM averaged
+  to that cell size, + the UAV ortho on the 20 cm grid (DOP20 has 20 cm too).
+  Same sensor and date as uav, same cell size as public at 1 m: the sweep
+  separates resolution from sensor, date and processing.
 
-Features per candidate outline (all on the common 20 cm grid; ring = 0-2 m
-outside the outline):
-- shape (from the candidate generator, on the source terrain): walls, depth_m,
-  closed_m, roundness, area_m2, elongation
-- terrain signals per DEM (uav: LiDAR DSM and the photogrammetric RGB DSM;
-  public: DGM1): residual relief (sigma 10 m low-pass removed) inside vs ring,
+Labels are positive-unlabelled (PU): a mapped doline is certain, a candidate
+without one is unknown (it can be an unmapped doline or another hollow), not a
+confirmed negative. Consequences: the classifier learns "mapped vs the rest",
+which under the selected-completely-at-random assumption ranks like "doline vs
+not" (Elkan & Noto 2008, KDD; Bekker & Davis 2020, Mach. Learn. 109); recall of
+the 189 mapped dolines is the main metric; precision at a budget is a lower
+bound (precision_min); AP is reported with its baseline (share of positives).
+
+Features per candidate outline (20 cm grid; ring = 0-2 m outside the outline):
+- shape (from the candidate generator): walls, depth_m, closed_m, roundness,
+  area_m2, elongation
+- terrain per DEM: residual relief (sigma 10 m low-pass removed) inside vs ring,
   depth below the ring, relief spread, slope P90 inside, slope in the ring
-- image signals per ortho (uav: Aug 2025 RGB ortho; public: DOP20 2024-07-30):
-  brightness inside vs ring, dark share (pixels below the ring's 10th
-  percentile), brightness spread, darkest 5 % vs ring, greenness (ExG) contrast
-- context: regional slope (sigma 25 m), on Wettersteinkalk (dGK25, public)
+- image per ortho: brightness inside vs ring, dark share, brightness spread,
+  darkest 5 % vs ring, greenness (ExG) contrast
+- context: regional slope (sigma 25 m), on Wettersteinkalk (dGK25)
 
-Model: random forest (500 trees, balanced class weights). Spatial cross-
-validation: 200 m blocks, StratifiedGroupKFold (5 folds), 5 repeats with other
-splits; scores are out-of-fold means. Feature-group ablation per source.
+Model: random forest (500 trees, balanced class weights). Spatial CV: 200 m
+blocks, StratifiedGroupKFold (5 folds) x 5 repeats; out-of-fold mean scores.
+Checks of the validation design: blocks of 100 and 400 m, and random
+(non-spatial) CV as the optimistic bound.
 
-Metrics: average precision (candidate level); end-to-end recall of the 189
-dolines when the top K candidates are reviewed (K = 1x, 2x, 5x the inventory),
-precision of those K; recall by doline size; the fixed-threshold rule of
-doline_candidates.py ("deutlich") as the baseline. Independent check: field-
-found dolines that are not in the inventory (review/field_dolines_unmapped).
+Uncertainty: block bootstrap (1000 x, 200 m blocks, dolines go with the block of
+their rim) of the out-of-fold scores -> 95 % intervals of AP, recall and
+precision_min; Wilson intervals per size class. Matching: loose (the label:
+IoU >= 0.25 or the candidate holds the doline point) and strict (IoU >= 0.5,
+one-to-one, greedy in score order).
 
-Caveat: the inventory was mapped from the same Aug 2025 data (LiDAR hillshade,
-RGB), so the UAV model partly learns what the mapper saw; candidates not in
-the inventory are treated as negatives although some are real (review list).
+Feature value: drop-one-group ablation from the full model (AP loss).
+Transfer: train on lidar_1m (or uav), score the public candidates; the folds
+are the same 200 m blocks for both, so no doline is scored by a model that saw
+it. Detection vs size: logistic fit of found (top 2x) on log2(diameter in
+pixels of the source DEM) -> D50, bootstrap over dolines.
 
-Outputs: Master_Thesis/data/processed/detection/ scored_<source>.gpkg (out-
-of-fold score per candidate), ablation.csv, recall_by_size.csv,
-importance_<source>.csv, detection_model.png
+Outputs (Master_Thesis/data/processed/detection/): ablation.csv, dropone.csv,
+cv_design.csv, transfer.csv, sweep.csv, d50.csv, recall_by_size.csv,
+oof_scores_<source>.csv, scored_<source>.gpkg (uav, public),
+detection_model.png, detection_sweep.png
 """
 
 import sys
+import time
 
 import geopandas as gpd
 import matplotlib
@@ -50,8 +65,9 @@ from rasterio.features import geometry_mask
 from rasterio.windows import from_bounds
 from scipy import ndimage
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
-from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 
 from master_thesis.paths import INTERIM, MANUAL, PROCESSED
 
@@ -60,24 +76,35 @@ import doline_candidates as dc  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 
 CRS = "EPSG:32632"
 EPOCH = "2025-08-20"
 GRID = INTERIM / "coregistered_20cm"
 DET = PROCESSED / "detection"
+CACHE = INTERIM / "detection_features"
 RES = 0.2
 RING_M = 2.0
 BLOCK_M = 200.0
 N_FOLDS, N_REPEATS = 5, 5
+N_BOOT = 1000
 BUDGETS = (1, 2, 5)  # x inventory size
+STRICT_IOU = 0.5
 SIZE_BINS = [0, 2, 4, 8, 100]  # m, equivalent diameter of the mapped rim
+ORTHO = GRID / "20250820_terra_ppk_rgb_om.tif"
 SOURCES = {
     "uav": {"dems": {"lidar": GRID / "20250820_terra_ppk_lidar_dsm.tif",
                      "rgbdsm": GRID / "20250820_terra_ppk_rgb_dsm.tif"},
-            "orthos": {"ortho": GRID / "20250820_terra_ppk_rgb_om.tif"}},
+            "orthos": {"ortho": ORTHO}, "cell": 0.2},
     "public": {"dems": {"dgm1": GRID / "bavaria_dgm1.tif"},
-               "orthos": {"dop": GRID / "bavaria_dop20_2024-07-30.tif"}},
+               "orthos": {"dop": GRID / "bavaria_dop20_2024-07-30.tif"}, "cell": 1.0},
+    **{f"lidar_{c}m": {"dems": {"dem": DET / f"lidar_{c}m_dsm.tif"},
+                       "orthos": {"img": ORTHO}, "cell": float(c)} for c in ("0.5", "1", "2")},
 }  # fmt: skip
+SWEEP = ["uav", "lidar_0.5m", "lidar_1m", "lidar_2m", "public"]
+SWEEP_CONFIGS = {"shape": ["shape"], "terrain": ["shape", "dem"],
+                 "terrain + ortho": ["shape", "dem", "img"]}  # fmt: skip
+ALIAS = {"uav": {"lidar": "dem", "ortho": "img"}, "public": {"dgm1": "dem", "dop": "img"}}
 ABLATION = {
     "uav": {
         "shape (LiDAR)": ["shape"],
@@ -96,7 +123,13 @@ ABLATION = {
         "all + context": ["shape", "dgm1", "dop", "context"],
     },
 }
+FULL = "all + context"
 SHAPE = ["walls", "depth_m", "closed_m", "roundness", "area_m2", "elongation"]
+COLORS = {"uav": "#0f4a96", "lidar_0.5m": "#2370cd", "lidar_1m": "#519ced",
+          "lidar_2m": "#9dc8f7", "public": "#f47230", "transfer": "#00b894"}  # fmt: skip
+
+
+# ---------------------------------------------------------------- features
 
 
 def windows(geoms: gpd.GeoSeries, tf: Affine, shape: tuple[int, int]):
@@ -197,8 +230,19 @@ def elongation(g) -> float:
     return float(max(a, b) / max(min(a, b), 1e-6))
 
 
+def block_id(x: np.ndarray, y: np.ndarray, size: float) -> np.ndarray:
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    return (np.floor(x / size).astype(int).astype(str).astype(object) + "_"
+            + np.floor(y / size).astype(int).astype(str))  # fmt: skip
+
+
 def features(source: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
-    c = gpd.read_file(DET / f"candidates_{source}.gpkg", layer="candidates")
+    """Candidates with all feature groups; cached until the candidates change."""
+    cand = DET / f"candidates_{source}.gpkg"
+    cache = CACHE / f"features_{source}.pkl"
+    if cache.exists() and cache.stat().st_mtime > cand.stat().st_mtime:
+        return pd.read_pickle(cache)
+    c = gpd.read_file(cand, layer="candidates")
     c["elongation"] = [elongation(g) for g in c.geometry]
     groups = {"shape": SHAPE}
     parts = []
@@ -216,117 +260,451 @@ def features(source: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     c = pd.concat([c] + parts, axis=1)
     c["label"] = c.mapped_id.notna().astype(int)
     cen = c.geometry.centroid
-    c["block"] = (np.floor(cen.x / BLOCK_M).astype(int).astype(str) + "_"
-                  + np.floor(cen.y / BLOCK_M).astype(int).astype(str))  # fmt: skip
+    c["cen_x"], c["cen_y"] = cen.x.to_numpy(), cen.y.to_numpy()
+    CACHE.mkdir(parents=True, exist_ok=True)
+    pd.to_pickle((c, groups), cache)
     return c, groups
 
 
-def oof_scores(X: np.ndarray, y: np.ndarray, blocks: np.ndarray) -> np.ndarray:
+def matrix(c: pd.DataFrame, cols: list[str], fill: np.ndarray | None = None) -> np.ndarray:
+    X = c[cols].to_numpy(dtype="float64")
+    med = np.nanmedian(X, axis=0) if fill is None else fill
+    return np.where(np.isfinite(X), X, med)
+
+
+# ---------------------------------------------------------------- models
+
+
+def forest(seed: int) -> RandomForestClassifier:
+    return RandomForestClassifier(500, min_samples_leaf=2, class_weight="balanced_subsample",
+                                  n_jobs=-1, random_state=seed)  # fmt: skip
+
+
+def oof_scores(X: np.ndarray, y: np.ndarray, groups: np.ndarray | None) -> np.ndarray:
+    """Out-of-fold scores, mean of N_REPEATS; groups=None: random (non-spatial) CV."""
     scores = np.zeros((N_REPEATS, len(y)))
     for rep in range(N_REPEATS):
-        cv = StratifiedGroupKFold(N_FOLDS, shuffle=True, random_state=rep)
-        for tr, te in cv.split(X, y, blocks):
-            rf = RandomForestClassifier(500, min_samples_leaf=2, class_weight="balanced_subsample",
-                                        n_jobs=-1, random_state=rep)  # fmt: skip
-            rf.fit(X[tr], y[tr])
-            scores[rep, te] = rf.predict_proba(X[te])[:, 1]
+        if groups is None:
+            split = StratifiedKFold(N_FOLDS, shuffle=True, random_state=rep).split(X, y)
+        else:
+            split = StratifiedGroupKFold(N_FOLDS, shuffle=True, random_state=rep).split(
+                X, y, groups
+            )
+        for tr, te in split:
+            scores[rep, te] = forest(rep).fit(X[tr], y[tr]).predict_proba(X[te])[:, 1]
     return scores.mean(axis=0)
 
 
-def evaluate(c: pd.DataFrame, score: np.ndarray, n_inv: int) -> dict:
-    out = {"AP": round(average_precision_score(c.label, score), 3)}
-    order = np.argsort(-score)
-    for b in BUDGETS:
-        top = c.iloc[order[: b * n_inv]]
-        out[f"recall_top{b}x"] = round(top.mapped_id.dropna().nunique() / n_inv, 3)
-        out[f"precision_top{b}x"] = round(float(top.label.mean()), 3)
-    return out
+def transfer_scores(tr: pd.DataFrame, te: pd.DataFrame, cols_tr, cols_te) -> np.ndarray:
+    """Train on one source, score another; folds = the same 200 m blocks for both."""
+    btr = block_id(tr["cen_x"], tr["cen_y"], BLOCK_M)
+    bte = block_id(te["cen_x"], te["cen_y"], BLOCK_M)
+    blocks = np.unique(np.concatenate([btr, bte]))
+    Xtr = matrix(tr, cols_tr)
+    Xte = matrix(te, cols_te)
+    y = tr.label.to_numpy()
+    scores = np.zeros((N_REPEATS, len(te)))
+    for rep in range(N_REPEATS):
+        perm = np.random.default_rng(rep).permutation(len(blocks))
+        fold = dict(zip(blocks[perm], np.arange(len(blocks)) % N_FOLDS, strict=True))
+        ftr = np.array([fold[b] for b in btr])
+        fte = np.array([fold[b] for b in bte])
+        for f in range(N_FOLDS):
+            rf = forest(rep).fit(Xtr[ftr != f], y[ftr != f])
+            scores[rep, fte == f] = rf.predict_proba(Xte[fte == f])[:, 1]
+    return scores.mean(axis=0)
+
+
+# ---------------------------------------------------------------- metrics
+
+
+class Evaluator:
+    """Metrics of a score vector over one source's candidates, with block bootstrap."""
+
+    def __init__(self, c: pd.DataFrame, rims: gpd.GeoDataFrame):
+        self.n_inv = len(rims)
+        self.y = c.label.to_numpy()
+        self.mid = c.mapped_id.fillna(-1).to_numpy(dtype="int64")
+        # strict pairs: candidate position -> [(rim id, IoU >= STRICT_IOU)]
+        cg = gpd.GeoDataFrame(geometry=c.geometry.to_numpy(), crs=CRS)
+        j = gpd.sjoin(cg, rims[["geometry"]].reset_index(), predicate="intersects")
+        self.pairs: dict[int, list[tuple[int, float]]] = {}
+        for i, row in j.iterrows():
+            a, b = cg.geometry[i], rims.geometry[row["id"]]
+            iou = a.intersection(b).area / a.union(b).area
+            if iou >= STRICT_IOU:
+                self.pairs.setdefault(i, []).append((int(row["id"]), iou))
+        # bootstrap blocks: a doline and its candidates go with the block of the rim
+        rc = rims.geometry.centroid
+        rim_block = pd.Series(block_id(rc.x, rc.y, BLOCK_M), index=rims.index)
+        cb = block_id(c["cen_x"], c["cen_y"], BLOCK_M)
+        cb = np.where(self.mid >= 0, rim_block.reindex(self.mid).to_numpy(), cb)
+        self.blocks = np.unique(np.concatenate([cb, rim_block.to_numpy()]))
+        self.cand_of = {b: np.flatnonzero(cb == b) for b in self.blocks}
+        self.rims_in = rim_block.value_counts().reindex(self.blocks, fill_value=0).to_numpy()
+
+    def strict(self, order: np.ndarray, k: int) -> int:
+        used, n = set(), 0
+        for i in order[:k]:
+            for rid, _ in sorted(self.pairs.get(int(i), []), key=lambda t: -t[1]):
+                if rid not in used:
+                    used.add(rid)
+                    n += 1
+                    break
+        return n
+
+    def point(self, s: np.ndarray) -> dict:
+        order = np.argsort(-s)
+        out = {"AP": average_precision_score(self.y, s), "AP_baseline": self.y.mean()}
+        for b in BUDGETS:
+            k = b * self.n_inv
+            top = self.mid[order[:k]]
+            out[f"recall_top{b}x"] = len(np.unique(top[top >= 0])) / self.n_inv
+            out[f"precision_min_top{b}x"] = float(self.y[order[:k]].mean())
+        k = 2 * self.n_inv
+        n = self.strict(order, k)
+        out["recall_strict_top2x"], out["precision_min_strict_top2x"] = n / self.n_inv, n / k
+        return out
+
+    def boot(self, s: np.ndarray, seed: int = 0) -> dict:
+        rng = np.random.default_rng(seed)
+        keys = ["AP"] + [f"{m}_top{b}x" for b in BUDGETS for m in ("recall", "precision_min")]
+        res = {k: [] for k in keys}
+        nb = len(self.blocks)
+        for _ in range(N_BOOT):
+            pick = rng.integers(0, nb, nb)
+            idx = np.concatenate([self.cand_of[self.blocks[p]] for p in pick])
+            copy = np.concatenate([np.full(len(self.cand_of[self.blocks[p]]), j)
+                                   for j, p in enumerate(pick)])  # fmt: skip
+            n_inv = int(self.rims_in[pick].sum())
+            y, sc, mid = self.y[idx], s[idx], self.mid[idx]
+            if y.sum() == 0 or n_inv == 0:
+                continue
+            res["AP"].append(average_precision_score(y, sc))
+            order = np.argsort(-sc)
+            for b in BUDGETS:
+                top = order[: b * n_inv]
+                hit = mid[top] >= 0
+                res[f"recall_top{b}x"].append(
+                    len(np.unique(copy[top][hit] * 100000 + mid[top][hit])) / n_inv
+                )
+                res[f"precision_min_top{b}x"].append(float(y[top].mean()))
+        return {f"{k}_ci": f"{np.percentile(v, 2.5):.2f}-{np.percentile(v, 97.5):.2f}"
+                for k, v in res.items()}  # fmt: skip
+
+    def row(self, s: np.ndarray, ci: bool = True) -> dict:
+        out = {k: round(v, 3) for k, v in self.point(s).items()}
+        return {**out, **self.boot(s)} if ci else out
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> str:
+    if n == 0:
+        return ""
+    p = k / n
+    d = 1 + z**2 / n
+    m = (p + z**2 / (2 * n)) / d
+    h = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / d
+    return f"{max(m - h, 0):.2f}-{min(m + h, 1):.2f}"
+
+
+def found_top2x(c: pd.DataFrame, s: np.ndarray, rims: gpd.GeoDataFrame) -> tuple:
+    top = c.mapped_id.to_numpy()[np.argsort(-s)[: 2 * len(rims)]]
+    return rims.index.isin(pd.Series(top).dropna()), rims.index.isin(c.mapped_id.dropna())
+
+
+def d50(d_px: np.ndarray, hit: np.ndarray, seed: int = 0) -> tuple[float, str]:
+    """Diameter (pixels) at which half the dolines are found: logistic on log2 D.
+
+    Only inside the observed diameter range: a fit that crosses 0.5 below the
+    smallest (above the largest) doline is reported as "<min" (">max"), as are
+    such bootstrap replicates (they are kept at the range edge for the interval).
+    """
+    lo, hi = d_px.min(), d_px.max()
+
+    def fit(x, h):
+        if not h.any():
+            return np.inf
+        if h.all():
+            return 0.0
+        lr = LogisticRegression(C=np.inf).fit(x[:, None], h)
+        b0, b1 = lr.intercept_[0], lr.coef_[0, 0]
+        if b1 <= 0:
+            return np.nan
+        return 2 ** (-b0 / b1)
+
+    def fmt(v):
+        return "<min" if v < lo else ">max" if v > hi else f"{v:.1f}"
+
+    x = np.log2(d_px)
+    est = fit(x, hit)
+    rng = np.random.default_rng(seed)
+    bs = np.array([fit(x[i], hit[i]) for i in (rng.integers(0, len(x), len(x))
+                                                for _ in range(N_BOOT))])  # fmt: skip
+    bs = np.clip(bs[np.isfinite(bs) | np.isinf(bs)], lo * 0.999, hi * 1.001)
+    return (est if lo <= est <= hi else np.nan), (
+        f"{fmt(est)} [{fmt(np.nanpercentile(bs, 2.5))}-{fmt(np.nanpercentile(bs, 97.5))}]"
+    )
+
+
+# ---------------------------------------------------------------- main
 
 
 def main() -> None:
+    t0 = time.time()
     pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS).set_index("id")
     rims = gpd.read_file(MANUAL / "sinkhole_polygons.gpkg", layer="sinkholes").to_crs(CRS)
     rims = rims[(rims.epoch == EPOCH) & (rims.sub_pit != "yes") & rims.id.isin(pts.index)]
     rims = rims.set_index("id")
     n_inv = len(rims)
-    diam = 2 * np.sqrt(rims.area / np.pi)
+    diam = pd.Series(2 * np.sqrt(rims.area / np.pi), index=rims.index)
     field = gpd.read_file(PROCESSED / "review" / "field_dolines_unmapped.gpkg").to_crs(CRS)
 
-    rows, size_rows, fig_curves = [], [], {}
+    data, ev, oof = {}, {}, {}
+    rows, drop_rows, cv_rows, size_rows, sweep_rows, d50_rows, tr_rows = ([] for _ in range(7))
+
+    def log(msg: str) -> None:
+        print(f"[{(time.time() - t0) / 60:5.1f} min] {msg}", flush=True)
+
+    def run(source: str, name: str, gs: list[str], groups_cv) -> np.ndarray:
+        """Out-of-fold scores of one feature set; groups_cv=None: random CV."""
+        c, groups = data[source]
+        cols = [f for g in gs for f in groups[g]]
+        s = oof_scores(matrix(c, cols), c.label.to_numpy(), groups_cv)
+        oof[source][name] = s
+        return s
+
+    # ---- in-domain models, ablation, drop-one, CV design
     for source in SOURCES:
         c, groups = features(source)
-        y, blocks = c.label.to_numpy(), c.block.to_numpy()
-        reach_n = c.mapped_id.nunique()
-        print(f"{source}: {len(c)} candidates, {y.sum()} positive, "
-              f"{reach_n}/{n_inv} dolines reachable, {len(set(blocks))} blocks")  # fmt: skip
-        rule = ((c.depth_m >= 0.7) & (c.walls >= 27) & (c.roundness >= 0.7)
-                & (c.area_m2 >= 3.0)).to_numpy()  # fmt: skip
-        sel = c[rule]
-        rows.append({"source": source, "features": "rule 'deutlich' (fixed thresholds)",
-                     "n_selected": int(rule.sum()),
-                     "recall_rule": round(sel.mapped_id.dropna().nunique() / n_inv, 3),
-                     "precision_rule": round(float(sel.label.mean()), 3)})  # fmt: skip
-        best = None
-        for name, gs in ABLATION[source].items():
-            cols = [f for g in gs for f in groups[g]]
-            X = c[cols].to_numpy(dtype="float64")
-            X = np.where(np.isfinite(X), X, np.nanmedian(X, axis=0))
-            s = oof_scores(X, y, blocks)
-            ev = evaluate(c, s, n_inv)
-            rows.append({"source": source, "features": name, "n_features": len(cols), **ev})
-            print(f"  {name:34s} {ev}")
-            if best is None or ev["AP"] > best[1]["AP"]:
-                best = (name, ev, s, cols, X)
-        name, ev, s, cols, X = best
-        c["score"] = s
-        c["rank"] = (-s).argsort().argsort() + 1
-        fig_curves[source] = (name, c[["label", "score"]].copy(), c)
-        # recall by doline size at the 2x budget, best model
-        top = c.nsmallest(2 * n_inv, "rank")
-        hit = rims.index.isin(top.mapped_id.dropna())
-        reach = rims.index.isin(c.mapped_id.dropna())
+        c["block"] = block_id(c["cen_x"], c["cen_y"], BLOCK_M)
+        data[source], oof[source] = (c, groups), {}
+        ev[source] = Evaluator(c, rims)
+        blocks = c.block.to_numpy()
+        log(f"{source}: {len(c)} candidates, {c.label.sum()} positive, "
+            f"{c.mapped_id.nunique()}/{n_inv} dolines reachable, "
+            f"{len(set(blocks))} blocks")  # fmt: skip
+        configs = ABLATION.get(source, SWEEP_CONFIGS)
+        if source in ("uav", "public"):
+            rule = ((c.depth_m >= 0.7) & (c.walls >= 27) & (c.roundness >= 0.7)
+                    & (c.area_m2 >= 3.0)).to_numpy()  # fmt: skip
+            sel = c[rule]
+            rows.append({"source": source, "features": "rule 'deutlich' (fixed thresholds)",
+                         "n_selected": int(rule.sum()),
+                         "recall_rule": round(sel.mapped_id.dropna().nunique() / n_inv, 3),
+                         "precision_min_rule": round(float(sel.label.mean()), 3)})  # fmt: skip
+        for name, gs in configs.items():
+            s = run(source, name, gs, blocks)
+            r = ev[source].row(s)
+            rows.append({"source": source, "features": name,
+                         "n_features": sum(len(groups[g]) for g in gs), **r})  # fmt: skip
+            log(f"  {name:34s} AP {r['AP']:.3f} [{r['AP_ci']}]  recall2x "
+                f"{r['recall_top2x']:.3f} [{r['recall_top2x_ci']}]")  # fmt: skip
+        if source not in ABLATION:
+            continue
+        full = ABLATION[source][FULL]
+        base = ev[source].point(oof[source][FULL])
+        for g in full:
+            rest = [x for x in full if x != g]
+            match = [n for n, gs in ABLATION[source].items() if sorted(gs) == sorted(rest)]
+            s = oof[source][match[0]] if match else run(source, f"all - {g}", rest, blocks)
+            p = ev[source].point(s)
+            drop_rows.append({"source": source, "dropped": g,
+                              "AP": round(p["AP"], 3), "AP_loss": round(base["AP"] - p["AP"], 3),
+                              "recall_top2x_loss": round(base["recall_top2x"]
+                                                         - p["recall_top2x"], 3)})  # fmt: skip
+        cx, cy = c["cen_x"], c["cen_y"]
+        for label, grp in [("block 100 m", block_id(cx, cy, 100.0)), ("block 200 m", None),
+                           ("block 400 m", block_id(cx, cy, 400.0)),
+                           ("random (non-spatial)", "random")]:  # fmt: skip
+            if grp is None:
+                s = oof[source][FULL]
+            elif isinstance(grp, str):
+                s = run(source, "full, random CV", full, None)
+            else:
+                s = run(source, f"full, {label}", full, grp)
+            p = ev[source].point(s)
+            cv_rows.append({"source": source, "validation": label,
+                            **{k: round(p[k], 3) for k in ("AP", "recall_top2x",
+                                                           "precision_min_top2x")}})  # fmt: skip
+        log(f"  drop-one and CV design done for {source}")
+
+    # ---- best models: scored layers, size classes, field dolines
+    best = {}
+    for source in ("uav", "public"):
+        c, _ = data[source]
+        name = max(ABLATION[source], key=lambda n: average_precision_score(c.label, oof[source][n]))
+        s = oof[source][name]
+        best[source] = name
+        c["score"], c["rank"] = s, (-s).argsort().argsort() + 1
+        hit, reach = found_top2x(c, s, rims)
         cls = pd.cut(diam, SIZE_BINS)
         for k, idx in rims.groupby(cls, observed=True).groups.items():
             m = rims.index.isin(idx)
-            size_rows.append({"source": source, "model": name, "D_class_m": str(k),
-                              "n": int(m.sum()), "reachable": round(float(reach[m].mean()), 2),
-                              "recall_top2x": round(float(hit[m].mean()), 2)})  # fmt: skip
-        # field-found dolines that are not in the inventory: inside a top-2x candidate?
-        topg = top.geometry.buffer(1.0).union_all()
+            n = int(m.sum())
+            size_rows.append({"source": source, "model": name, "D_class_m": str(k), "n": n,
+                              "reachable": round(reach[m].mean(), 2),
+                              "reachable_ci": wilson(int(reach[m].sum()), n),
+                              "recall_top2x": round(hit[m].mean(), 2),
+                              "recall_top2x_ci": wilson(int(hit[m].sum()), n)})  # fmt: skip
+        topg = c.nsmallest(2 * n_inv, "rank").geometry.buffer(1.0).union_all()
         n_f = int(field.geometry.within(topg).sum())
-        print(f"  field dolines not in the inventory inside a top-2x candidate: {n_f}/{len(field)}")
-        rows[-1]["field_unmapped_in_top2x"] = f"{n_f}/{len(field)}"
-        rf = RandomForestClassifier(500, min_samples_leaf=2, class_weight="balanced_subsample",
-                                    n_jobs=-1, random_state=0).fit(X, y)  # fmt: skip
-        imp = pd.Series(rf.feature_importances_, index=cols).sort_values(ascending=False)
-        imp.round(4).to_csv(DET / f"importance_{source}.csv", header=["impurity_importance"])
+        log(f"{source} best = {name}; field dolines not in the inventory in top 2x: "
+            f"{n_f}/{len(field)}")  # fmt: skip
+        for r in rows:
+            if r["source"] == source and r["features"] == name:
+                r["field_unmapped_in_top2x"] = f"{n_f}/{len(field)}"
         out = c[["walls", "depth_m", "closed_m", "roundness", "area_m2", "mapped_id", "label",
                  "score", "rank", "block", "geometry"]].copy()  # fmt: skip
         out["score"] = out.score.round(3)
+        out = gpd.GeoDataFrame(out, geometry="geometry", crs=CRS)
         out.to_file(DET / f"scored_{source}.gpkg", layer="scored", driver="GPKG")
 
-    pd.DataFrame(rows).to_csv(DET / "ablation.csv", index=False)
-    pd.DataFrame(size_rows).to_csv(DET / "recall_by_size.csv", index=False)
-    print(pd.DataFrame(size_rows).to_string(index=False))
+    # ---- transfer: train on UAV (1 m or 20 cm), score the public candidates
+    pub, pub_groups = data["public"]
+    for train in ("lidar_1m", "uav"):
+        c_tr, g_tr = data[train]
+        alias = ALIAS.get(train, {})
+        g_tr = {alias.get(k, k): v for k, v in g_tr.items()}
+        g_te = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
+        for name, gs in SWEEP_CONFIGS.items():
+            s = transfer_scores(c_tr, pub, [f for g in gs for f in g_tr[g]],
+                                [f for g in gs for f in g_te[g]])  # fmt: skip
+            oof["public"][f"transfer {train} {name}"] = s
+            r = ev["public"].row(s)
+            tr_rows.append({"train": train, "test": "public", "features": name, **r})
+            log(f"transfer {train} -> public, {name}: AP {r['AP']:.3f} "
+                f"recall2x {r['recall_top2x']:.3f}")  # fmt: skip
+    # in-domain on public with the same block folds, for a fair comparison
+    g_pub = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
+    for name, gs in SWEEP_CONFIGS.items():
+        cols = [f for g in gs for f in g_pub[g]]
+        s = transfer_scores(pub, pub, cols, cols)
+        r = ev["public"].row(s)
+        tr_rows.append({"train": "public (same folds)", "test": "public", "features": name, **r})
 
-    fig, axs = plt.subplots(1, 2, figsize=(11, 4.5))
-    for source, (name, d, c) in fig_curves.items():
-        order = np.argsort(-d.score.to_numpy())
-        k = np.arange(1, len(order) + 1)
-        found = pd.Series(c.mapped_id.to_numpy()[order]).notna().cumsum().to_numpy()
-        uniq = np.array(
-            [c.mapped_id.iloc[order[:i]].nunique() for i in k[:: max(len(k) // 400, 1)]]
-        )
-        axs[0].plot(k[:: max(len(k) // 400, 1)], uniq / n_inv, label=f"{source}: {name}")
-        axs[1].plot(k, found / k, label=f"{source}: {name}")
-    axs[0].set_xscale("log"), axs[0].set_xlabel("candidates reviewed (by score)")
-    axs[0].set_ylabel("share of the 189 dolines found"), axs[0].legend(fontsize=8)
-    for b in BUDGETS:
-        axs[0].axvline(b * n_inv, color="grey", lw=0.5)
-    axs[1].set_xscale("log"), axs[1].set_xlabel("candidates reviewed (by score)")
-    axs[1].set_ylabel("precision"), axs[1].legend(fontsize=8)
+    # ---- resolution sweep: same configs on every source, D50 in pixels
+    for source in SWEEP:
+        c, groups = data[source]
+        alias = ALIAS.get(source, {})
+        cell = SOURCES[source]["cell"]
+        for name, gs in SWEEP_CONFIGS.items():
+            real = [next((k for k, v in alias.items() if v == g), g) for g in gs]
+            key = next((n for n, x in ABLATION.get(source, {}).items() if x == real), name)
+            s = oof[source].get(key)
+            if s is None:
+                s = run(source, key, real, c.block.to_numpy())
+            r = next(x for x in rows if x["source"] == source and x["features"] == key)
+            sweep_rows.append({"source": source, "cell_m": cell, "features": name,
+                               "candidates": len(c), "reachable": round(
+                                   c.mapped_id.nunique() / n_inv, 3),
+                               **{k: r[k] for k in r if k not in ("source", "features",
+                                                                  "n_features")}})  # fmt: skip
+            if name == "terrain + ortho":
+                hit, reach = found_top2x(c, s, rims)
+                dpx = diam.to_numpy() / cell
+                for what, h in (("stage 1 (candidate)", reach), ("top 2x", hit)):
+                    est, txt = d50(dpx, h)
+                    d50_rows.append({"source": source, "cell_m": cell, "found": what,
+                                     "D50_px": round(est, 1), "D50_px_ci": txt,
+                                     "D50_m": round(est * cell, 2),
+                                     "share_found": round(float(h.mean()), 3),
+                                     "D_px_range": f"{dpx.min():.1f}-{dpx.max():.1f}"})  # fmt: skip
+                sweep_rows[-1]["_hit"] = hit
+    log("sweep done")
+
+    pd.DataFrame(rows).to_csv(DET / "ablation.csv", index=False)
+    pd.DataFrame(drop_rows).to_csv(DET / "dropone.csv", index=False)
+    pd.DataFrame(cv_rows).to_csv(DET / "cv_design.csv", index=False)
+    pd.DataFrame(tr_rows).to_csv(DET / "transfer.csv", index=False)
+    pd.DataFrame(size_rows).to_csv(DET / "recall_by_size.csv", index=False)
+    pd.DataFrame(d50_rows).to_csv(DET / "d50.csv", index=False)
+    sw = pd.DataFrame(sweep_rows)
+    sw.drop(columns="_hit").to_csv(DET / "sweep.csv", index=False)
+    for source, d in oof.items():
+        pd.DataFrame(d).round(4).to_csv(DET / f"oof_scores_{source}.csv", index=False)
+    for t in (rows, drop_rows, cv_rows, tr_rows, size_rows, d50_rows):
+        print(pd.DataFrame(t).to_string(index=False))
+
+    figures(data, oof, best, sw, diam, n_inv)
+    log("done")
+
+
+def figures(data, oof, best, sw, diam, n_inv) -> None:
+    plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False,
+                         "axes.grid": True, "grid.color": "#e6e6e6", "font.size": 9})  # fmt: skip
+    # recall / precision_min vs candidates reviewed, best models
+    fig, axs = plt.subplots(1, 2, figsize=(11, 4.2))
+    for source in ("uav", "public"):
+        c, _ = data[source]
+        s = oof[source][best[source]]
+        order = np.argsort(-s)
+        k = np.unique(np.geomspace(1, len(order), 300).astype(int))
+        mid = c.mapped_id.to_numpy()[order]
+        uniq = [pd.Series(mid[:i]).nunique() for i in k]
+        lab = c.label.to_numpy()[order].cumsum()
+        axs[0].plot(k, np.array(uniq) / n_inv, color=COLORS[source], lw=2,
+                    label=f"{source}: {best[source]}")  # fmt: skip
+        axs[1].plot(k, lab[k - 1] / k, color=COLORS[source], lw=2, label=source)
+    for ax in axs:
+        ax.set_xscale("log")
+        ax.set_xlabel("candidates reviewed (by score)")
+        for b in BUDGETS:
+            ax.axvline(b * n_inv, color="#999999", lw=0.6)
+    axs[0].set_ylabel(f"share of the {n_inv} mapped dolines found")
+    axs[1].set_ylabel("precision (lower bound: unmapped = unknown)")
+    axs[0].legend(fontsize=8, frameon=False)
     fig.tight_layout()
     fig.savefig(DET / "detection_model.png", dpi=150)
+    plt.close(fig)
+
+    # sweep: AP and recall (top 2x) vs cell size; detection vs diameter in pixels
+    fig, axs = plt.subplots(1, 3, figsize=(14, 4.2))
+    t = sw[sw.features == "terrain + ortho"]
+    lid, pub = t[t.source != "public"], t[t.source == "public"].iloc[0]
+    # AP is not comparable across cell sizes (the share of positives changes with the
+    # candidate set); stage-1 reach and recall at a fixed review budget are.
+    n = n_inv
+    for ax, metric, lab in [(axs[0], "reachable", "share of dolines among the candidates"),
+                            (axs[1], "recall_top2x", "recall, top 2x budget (378)")]:  # fmt: skip
+        if metric == "reachable":
+            k = (lid[metric] * n).round().astype(int)
+            ci = [wilson(int(v), n) for v in k]
+            pci = wilson(int(round(pub[metric] * n)), n)
+        else:
+            ci, pci = list(lid[f"{metric}_ci"]), pub[f"{metric}_ci"]
+        lo = np.array([float(v.split("-")[0]) for v in ci])
+        hi = np.array([float(v.split("-")[1]) for v in ci])
+        ax.errorbar(lid.cell_m, lid[metric], yerr=[lid[metric] - lo, hi - lid[metric]],
+                    color=COLORS["uav"], marker="o", ms=6, lw=2, capsize=3,
+                    label="Aug 2025 LiDAR, averaged to the cell size")  # fmt: skip
+        plo, phi = (float(v) for v in pci.split("-"))
+        ax.errorbar([1.0], [pub[metric]], yerr=[[pub[metric] - plo], [phi - pub[metric]]],
+                    color=COLORS["public"], marker="s", ms=7, capsize=3, ls="none",
+                    label="public DGM1 + DOP20")  # fmt: skip
+        ax.set_xscale("log")
+        ax.set_xticks([0.2, 0.5, 1, 2], ["0.2", "0.5", "1", "2"])
+        ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ax.set_xlabel("DEM cell size (m)")
+        ax.set_ylabel(lab)
+        ax.set_ylim(0, 1)
+        ax.legend(fontsize=8, frameon=False, loc="lower left")
+    ax = axs[2]
+    for _, r in t.iterrows():
+        dpx = diam.to_numpy() / r.cell_m
+        x = np.log2(dpx)
+        lr = LogisticRegression(C=np.inf).fit(x[:, None], r["_hit"])
+        g = np.linspace(x.min(), x.max(), 100)
+        ax.plot(2**g, lr.predict_proba(g[:, None])[:, 1], color=COLORS[r.source], lw=2,
+                label=f"{r.source} ({r.cell_m:g} m)")  # fmt: skip
+    ax.axhline(0.5, color="#999999", lw=0.6)
+    ax.set_xscale("log")
+    ax.set_xlabel("doline diameter in DEM pixels")
+    ax.set_ylabel("P(found in top 2x), logistic fit")
+    ax.set_ylim(0, 1)
+    ax.legend(fontsize=8, frameon=False)
+    fig.tight_layout()
+    fig.savefig(DET / "detection_sweep.png", dpi=150)
+    plt.close(fig)
 
 
 if __name__ == "__main__":

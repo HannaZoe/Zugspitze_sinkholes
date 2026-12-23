@@ -37,7 +37,11 @@ detection_model.py; positive-unlabelled metrics (recall of the mapped dolines,
 precision_min). v2 candidates are also scored with the v1 matching rule.
 
 Outputs (Master_Thesis/data/processed/detection/): v2_ablation.csv,
-v2_dropone.csv, v2_failures.csv, v2_paired.csv, oof_scores_v2_<set>.csv, scored_uav_v2.gpkg
+v2_dropone.csv, v2_failures.csv, v2_paired.csv, oof_scores_v2_<set>.csv,
+scored_uav_v2.gpkg, scored_uav_v3.gpkg
+
+Version 3 candidates (candidates_uav_v3.gpkg, 2026-12-23): v2 plus the outlines
+of the closed-depression hierarchy (see detection_candidates.py --v3).
 """
 
 import sys
@@ -67,7 +71,11 @@ RES = dm.RES
 OPEN_R, OPEN_DIRS = 10.0, 16  # m, directions
 EDGE_BAND_PX = 3  # 0.6 m
 CORE_SHARE = 0.65  # core = inside pixels at >= this share of the largest distance to the outline
-SETS = {"uav": "candidates_uav.gpkg", "uav_v2": "candidates_uav_v2.gpkg"}
+SETS = {
+    "uav": "candidates_uav.gpkg",
+    "uav_v2": "candidates_uav_v2.gpkg",
+    "uav_v3": "candidates_uav_v3.gpkg",
+}
 GROUPS_V1 = ["shape", "lidar", "rgbdsm", "ortho", "context"]
 ABLATION = {
     "v1 features": GROUPS_V1,
@@ -361,6 +369,8 @@ PAIRS = [
     ("uav", "v1 + form + centre + neighbours", "all"),
     ("uav", "v1 features", "all"),
     ("uav_v2", "v1 features", "all"),
+    ("uav_v3", "v1 features", "all"),
+    ("uav_v3", "v1 + form + centre + neighbours", "all"),
 ]
 
 
@@ -381,8 +391,8 @@ def main() -> None:
         c = add_glacio(name, c.reset_index(drop=True), groups)
         verdict = blind_index(c)
         blocks = dm.block_id(c["cen_x"], c["cen_y"], dm.BLOCK_M)
-        evs = {"label rule v1+part" if name == "uav_v2" else "label rule v1": dm.Evaluator(c, rims)}
-        if name == "uav_v2":
+        evs = {"label rule v1+part" if name != "uav" else "label rule v1": dm.Evaluator(c, rims)}
+        if name != "uav":
             c1 = c.assign(mapped_id=c.mapped_id_v1, label=c.mapped_id_v1.notna().astype(int))
             evs["label rule v1"] = dm.Evaluator(c1, rims)
         log(f"{name}: {len(c)} candidates, {c.label.sum()} positive, "
@@ -425,13 +435,13 @@ def main() -> None:
                           "ranked_low": int((reach & ~hit).sum()),
                           "not_reached": int((~reach).sum())})  # fmt: skip
         pd.DataFrame(oof[name]).round(4).to_csv(DET / f"oof_scores_v2_{name}.csv", index=False)
-        if name == "uav_v2":
+        if name != "uav":
             out = c[["walls", "depth_m", "closed_m", "roundness", "area_m2", "mapped_id",
                      "mapped_id_v1", "seed_type", "label", "geometry"]].copy()  # fmt: skip
             out["score"] = s.round(3)
             out["rank"] = (-s).argsort().argsort() + 1
             gpd.GeoDataFrame(out, geometry="geometry", crs=dm.CRS).to_file(
-                DET / "scored_uav_v2.gpkg", layer="scored", driver="GPKG"
+                DET / f"scored_{name}.gpkg", layer="scored", driver="GPKG"
             )
     pd.DataFrame(rows).to_csv(DET / "v2_ablation.csv", index=False)
     pd.DataFrame(drop_rows).to_csv(DET / "v2_dropone.csv", index=False)

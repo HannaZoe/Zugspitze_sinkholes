@@ -21,6 +21,16 @@ Version 2 (--v2, 2026-12-21, from the failure analysis):
   the old match is kept as mapped_id_v1
 Output: candidates_<source>_v2.gpkg (also seed_type).
 
+Version 3 (--v3, 2026-12-23, from the dolines that v2 does not reach): the v2
+candidates plus the closed-depression hierarchy (level-set idea after Wu et al.
+2019): the areas with sink-fill depth >= t at the levels LEVELS, each connected
+area an outline (holes filled, LEVEL_AREA m2). A compound hollow splits into its
+sub-basins as t rises, and a shaft gets the outline of its closed part, where
+the rim rule stopped at a ledge or ran on into the next hollow. walls of a level
+outline: rays with a rim (rim rule) from its lowest point. Outlines nearly
+identical to a v2 candidate (IoU >= DUP_IOU) are dropped. seed_type "level".
+Output: candidates_<source>_v3.gpkg.
+
 Re-matching (--rematch, 2026-12-23): after the inventory changes, the stored
 candidates are matched to the current rims again; the hollows themselves do not
 depend on the labels, so they are not regenerated (e.g. ... uav --v2 --rematch).
@@ -47,10 +57,13 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
+import shapely
 from affine import Affine
+from rasterio.features import geometry_mask
 from rasterio.warp import Resampling, reproject
+from rasterio.windows import from_bounds
 from scipy import ndimage
-from shapely.geometry import Point
+from shapely.geometry import Point, Polygon
 from skimage.morphology import reconstruction
 
 from master_thesis.paths import INTERIM, MANUAL, PROCESSED
@@ -77,6 +90,8 @@ BOWL_SIGMAS = (0.3, 2.0)  # m
 BOWL_H = 0.2  # m, minimum depth of a bowl seed below its 2 m surroundings
 BOWL_SPACING = 2.2  # m, window of the minimum filter
 DUP_IOU = 0.8
+LEVELS = (0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)  # m, sink-fill depth
+LEVEL_AREA = (0.3, 3000.0)  # m2, outlines kept
 PART_SHARE = 0.8
 WORKERS = int(__import__("os").environ.get("DET_WORKERS", 10))
 
@@ -216,11 +231,96 @@ def main(source: str, v2: bool = False) -> None:
     write(match_all(c, v2), source, v2)
 
 
-def out_path(source: str, v2: bool):
-    return OUT / f"candidates_{source}{'_v2' if v2 else ''}.gpkg"
+def out_path(source: str, v2: bool | str):
+    suffix = {False: "", True: "_v2"}.get(v2, f"_{v2}")
+    return OUT / f"candidates_{source}{suffix}.gpkg"
 
 
-def match_all(c: gpd.GeoDataFrame, v2: bool) -> gpd.GeoDataFrame:
+def level_outlines(depth_path) -> gpd.GeoDataFrame:
+    """Connected areas of sink-fill depth >= t for each t in LEVELS, holes filled."""
+    with rasterio.open(depth_path) as src:
+        d = src.read(1, masked=True).astype("float32").filled(0.0)
+        tf = src.transform
+    rows = []
+    for t in LEVELS:
+        lab, n = ndimage.label(d >= t, np.ones((3, 3)))
+        area = ndimage.sum(lab > 0, lab, np.arange(1, n + 1)) * abs(tf.a * tf.e)
+        keep = np.zeros(n + 1, bool)
+        keep[1:] = (area >= LEVEL_AREA[0]) & (area <= LEVEL_AREA[1])
+        for g, _ in rasterio.features.shapes(lab.astype("int32"), mask=keep[lab], transform=tf):
+            rows.append({"level": t, "geometry": Polygon(g["coordinates"][0])})
+    return gpd.GeoDataFrame(rows, crs=CRS)
+
+
+def lowest_points(c: gpd.GeoDataFrame, dsm) -> list[tuple[float, float]]:
+    out = []
+    with rasterio.open(dsm) as src:
+        for g in c.geometry:
+            w = from_bounds(*g.bounds, src.transform).round_offsets().round_lengths()
+            z = src.read(1, window=w, masked=True).astype("float32").filled(np.nan)
+            wt = src.window_transform(w)
+            ins = ~geometry_mask([g], z.shape, wt, all_touched=True) & np.isfinite(z)
+            if not ins.any():
+                out.append((g.centroid.x, g.centroid.y))
+                continue
+            r, col = np.unravel_index(np.argmin(np.where(ins, z, np.inf)), z.shape)
+            out.append(wt * (col + 0.5, r + 0.5))
+    return out
+
+
+def walls_chunk(args) -> list[int]:
+    dsm, depth, chunk = args
+    out = []
+    with rasterio.open(dsm) as zs, rasterio.open(depth) as ds:
+        for x, y in chunk:
+            z, tf = read_window(zs, x, y, HALF_M)
+            d, _ = read_window(ds, x, y, HALF_M)
+            try:
+                out.append(int(auto_rim(z, d, tf, Point(x, y))[2]))
+            except ValueError:
+                out.append(0)
+    return out
+
+
+def v3(source: str) -> None:
+    """v2 candidates plus the outlines of the closed-depression hierarchy."""
+    dsm, depth_path = SOURCES[source]
+    c2 = gpd.read_file(out_path(source, True), layer="candidates")
+    lv = level_outlines(depth_path)
+    n_lv = len(lv)
+    # drop level outlines nearly identical to a v2 candidate or to a kept level outline
+    j = gpd.sjoin(lv, c2[["geometry"]], predicate="intersects")
+    a = lv.geometry.loc[j.index].to_numpy()
+    b = c2.geometry.loc[j["index_right"]].to_numpy()
+    iou = shapely.area(shapely.intersection(a, b)) / shapely.area(shapely.union(a, b))
+    lv = lv.drop(index=np.unique(j.index[iou >= DUP_IOU])).reset_index(drop=True)
+    lv = drop_duplicates(lv).reset_index(drop=True)
+    seeds = lowest_points(lv, dsm)
+    with ProcessPoolExecutor(WORKERS) as ex:
+        idx = [list(range(i, len(seeds), WORKERS)) for i in range(WORKERS)]
+        parts = list(ex.map(walls_chunk, [(dsm, depth_path, [seeds[k] for k in ix]) for ix in idx]))
+    walls = np.zeros(len(seeds), int)
+    for ix, w in zip(idx, parts, strict=True):
+        walls[ix] = w
+    lv = lv.assign(seed_x=[x for x, _ in seeds], seed_y=[y for _, y in seeds], walls=walls,
+                   seed_type="level")  # fmt: skip
+    with rasterio.open(dsm) as src:
+        rel = dc.residual_relief(src.read(1, masked=True).astype("float32").filled(np.nan))
+        tf = src.transform
+    with rasterio.open(depth_path) as src:
+        depth = src.read(1, masked=True).astype("float32").filled(0.0)
+    lv = dc.measure(lv, rel, depth, tf)
+    del rel, depth
+    print(f"{source} v3: {n_lv} level outlines, {len(lv)} new after dropping duplicates "
+          f"of v2 and each other -> {len(c2) + len(lv)} candidates")  # fmt: skip
+    keep = ["walls", "depth_m", "closed_m", "roundness", "area_m2", "seed_type", "seed_x",
+            "seed_y", "geometry"]  # fmt: skip
+    c = pd.concat([c2[keep], lv[keep]], ignore_index=True)
+    c = gpd.GeoDataFrame(c, geometry="geometry", crs=CRS)
+    write(match_all(c, True), source, "v3")
+
+
+def match_all(c: gpd.GeoDataFrame, v2: bool | str) -> gpd.GeoDataFrame:
     """mapped_id (and for v2 mapped_id_v1) from the current Aug 2025 inventory."""
     pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS).set_index("id").geometry
     rims = gpd.read_file(MANUAL / "sinkhole_polygons.gpkg", layer="sinkholes").to_crs(CRS)
@@ -238,7 +338,7 @@ def match_all(c: gpd.GeoDataFrame, v2: bool) -> gpd.GeoDataFrame:
     return c
 
 
-def write(c: gpd.GeoDataFrame, source: str, v2: bool) -> None:
+def write(c: gpd.GeoDataFrame, source: str, v2: bool | str) -> None:
     cols = ["walls", "depth_m", "closed_m", "roundness", "area_m2", "mapped_id"]
     cols += ["mapped_id_v1", "seed_type"] if v2 else []
     c[cols + ["seed_x", "seed_y", "geometry"]].round(3).to_file(
@@ -246,7 +346,7 @@ def write(c: gpd.GeoDataFrame, source: str, v2: bool) -> None:
     )
 
 
-def rematch(source: str, v2: bool) -> None:
+def rematch(source: str, v2: bool | str) -> None:
     c = gpd.read_file(out_path(source, v2), layer="candidates")
     before = c.mapped_id.nunique()
     c = match_all(c.drop(columns=["mapped_id", "mapped_id_v1"], errors="ignore"), v2)
@@ -257,5 +357,11 @@ def rematch(source: str, v2: bool) -> None:
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    run = rematch if "--rematch" in sys.argv else main
-    run(args[0] if args else "uav", v2="--v2" in sys.argv)
+    src = args[0] if args else "uav"
+    ver = "v3" if "--v3" in sys.argv else "--v2" in sys.argv
+    if "--rematch" in sys.argv:
+        rematch(src, ver)
+    elif ver == "v3":
+        v3(src)
+    else:
+        main(src, v2=ver)

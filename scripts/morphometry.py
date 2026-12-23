@@ -114,6 +114,8 @@ def main() -> None:
     pg = gpd.read_file(MANUAL / "sinkhole_polygons.gpkg", layer="sinkholes").to_crs(CRS)
     pg = pg[(pg.epoch == EPOCH) & pg.id.notna()].copy()
     pg["id"] = pg.id.astype(int)
+    pt = gpd.read_file(MANUAL / "sinkhole_points.gpkg")  # type lives on the points now
+    pg["type"] = pg.id.map(pt.assign(id=pt.id.astype(int)).set_index("id")["type"])
     pg["area_m2"] = pg.area
     pg["perimeter_m"] = pg.length
     pg["diam_m"] = 2 * np.sqrt(pg.area_m2 / np.pi)

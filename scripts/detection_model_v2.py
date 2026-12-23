@@ -1,5 +1,9 @@
 """RQ1 detection, version 2: the mapper's cues as features, wider candidate set.
 
+Final model (frozen 2026-12-23): candidates uav_v3, feature set "all", label rule
+v1+part; its ranking is scored_uav_v3.gpkg. Evaluation of what it finds:
+detection_detectability.py. No further tuning.
+
 From the failure analysis (detection_failures.py): stage 2 loses shallow small
 dolines on slopes, and the unmapped top candidates sit between found and lost
 dolines. Version 2 adds features that follow how the dolines were mapped

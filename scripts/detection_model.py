@@ -3,8 +3,11 @@
 RQ1 (second part): how far can the dolines be detected with multi-sensor remote
 sensing, and what is left with public data only?
 
-Input: the candidates of detection_candidates.py, labelled by the final Aug
-2025 inventory (189 dolines, mapped_id). Sources:
+Input: the version 3 candidates of detection_candidates.py (h-minima and bowl
+seeds with the rim rule, plus the closed-depression hierarchy; since
+2026-12-23), labelled by the final Aug 2025 inventory (195 dolines, mapped_id:
+IoU >= 0.25, holding the doline point, or >= 0.8 of the candidate inside the
+rim). Sources:
 - uav: Aug 2025 Terra LiDAR DSM (20 cm) + photogrammetric RGB DSM + RGB ortho
 - public: Bavarian DGM1 (1 m) + DOP20 (2024-07-30)
 - lidar_0.5m / lidar_1m / lidar_2m (resolution sweep): the LiDAR DSM averaged
@@ -17,7 +20,7 @@ without one is unknown (it can be an unmapped doline or another hollow), not a
 confirmed negative. Consequences: the classifier learns "mapped vs the rest",
 which under the selected-completely-at-random assumption ranks like "doline vs
 not" (Elkan & Noto 2008, KDD; Bekker & Davis 2020, Mach. Learn. 109); recall of
-the 189 mapped dolines is the main metric; precision at a budget is a lower
+the mapped dolines is the main metric; precision at a budget is a lower
 bound (precision_min); AP is reported with its baseline (share of positives).
 
 Features per candidate outline (20 cm grid; ring = 0-2 m outside the outline):
@@ -33,6 +36,12 @@ Model: random forest (500 trees, balanced class weights). Spatial CV: 200 m
 blocks, StratifiedGroupKFold (5 folds) x 5 repeats; out-of-fold mean scores.
 Checks of the validation design: blocks of 100 and 400 m, and random
 (non-spatial) CV as the optimistic bound.
+
+Ranking: several candidates can outline the same hollow (nested levels), so the
+ranked list is thinned by non-maximum suppression (NMS): a candidate that
+overlaps a higher-scored kept one by >= NMS_SHARE of the smaller area is
+dropped. Recall, precision_min and strict matching count the kept list (nobody
+reviews the same spot twice); AP is over all candidates.
 
 Uncertainty: block bootstrap (1000 x, 200 m blocks, dolines go with the block of
 their rim) of the out-of-fold scores -> 95 % intervals of AP, recall and
@@ -61,6 +70,7 @@ import numpy as np
 import pandas as pd
 import pyogrio
 import rasterio
+import shapely
 from affine import Affine
 from rasterio.features import geometry_mask
 from rasterio.windows import from_bounds
@@ -90,6 +100,8 @@ BLOCK_M = 200.0
 N_FOLDS, N_REPEATS = 5, 5
 N_BOOT = 1000
 BUDGETS = (1, 2, 5)  # x inventory size
+CAND = "_v3"  # candidate version of detection_candidates.py
+NMS_SHARE = 0.5  # overlap (share of the smaller outline) that suppresses a lower-scored one
 STRICT_IOU = 0.5
 SIZE_BINS = [0, 2, 4, 8, 100]  # m, equivalent diameter of the mapped rim
 ORTHO = GRID / "20250820_terra_ppk_rgb_om.tif"
@@ -125,6 +137,10 @@ ABLATION = {
     },
 }
 FULL = "all + context"
+# Aug 2025 UAV only by default (decision 2026-12-23); public data, transfer and
+# the resolution sweep only with --public (their candidates need --v3 first)
+PUBLIC = "--public" in sys.argv
+RUN = list(SOURCES) if PUBLIC else ["uav"]
 SHAPE = ["walls", "depth_m", "closed_m", "roundness", "area_m2", "elongation"]
 COLORS = {"uav": "#0f4a96", "lidar_0.5m": "#2370cd", "lidar_1m": "#519ced",
           "lidar_2m": "#9dc8f7", "public": "#f47230", "transfer": "#00b894"}  # fmt: skip
@@ -263,8 +279,8 @@ def cached(cache, cand):
 
 def features(source: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     """Candidates with all feature groups; cached until the candidates change."""
-    cand = DET / f"candidates_{source}.gpkg"
-    cache = CACHE / f"features_{source}.pkl"
+    cand = DET / f"candidates_{source}{CAND}.gpkg"
+    cache = CACHE / f"features_{source}{CAND}.pkl"
     hit = cached(cache, cand)
     if hit is not None:
         return hit
@@ -344,6 +360,32 @@ def transfer_scores(tr: pd.DataFrame, te: pd.DataFrame, cols_tr, cols_te) -> np.
 # ---------------------------------------------------------------- metrics
 
 
+def nms_order(geom: np.ndarray, s: np.ndarray, share: float = NMS_SHARE) -> np.ndarray:
+    """Candidate positions in score order after non-maximum suppression."""
+    tree = shapely.STRtree(geom)
+    area = shapely.area(geom)
+    done = np.zeros(len(s), bool)
+    keep = []
+    for i in np.argsort(-s):
+        if done[i]:
+            continue
+        keep.append(i)
+        nb = tree.query(geom[i], predicate="intersects")
+        nb = nb[~done[nb]]
+        inter = shapely.area(shapely.intersection(geom[nb], geom[i]))
+        done[nb[inter >= share * np.minimum(area[nb], area[i])]] = True
+        done[i] = True
+    return np.array(keep, dtype=int)
+
+
+def nms_rank(geom: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Rank in the kept list (1 = best); suppressed candidates get NaN."""
+    r = np.full(len(s), np.nan)
+    k = nms_order(geom, s)
+    r[k] = np.arange(1, len(k) + 1)
+    return r
+
+
 class Evaluator:
     """Metrics of a score vector over one source's candidates, with block bootstrap."""
 
@@ -351,6 +393,7 @@ class Evaluator:
         self.n_inv = len(rims)
         self.y = c.label.to_numpy()
         self.mid = c.mapped_id.fillna(-1).to_numpy(dtype="int64")
+        self.geom = c.geometry.to_numpy()
         # strict pairs: candidate position -> [(rim id, IoU >= STRICT_IOU)]
         cg = gpd.GeoDataFrame(geometry=c.geometry.to_numpy(), crs=CRS)
         j = gpd.sjoin(cg, rims[["geometry"]].reset_index(), predicate="intersects")
@@ -379,8 +422,11 @@ class Evaluator:
                     break
         return n
 
-    def point(self, s: np.ndarray) -> dict:
-        order = np.argsort(-s)
+    def ranking(self, s: np.ndarray) -> np.ndarray:
+        return nms_order(self.geom, s)
+
+    def point(self, s: np.ndarray, order: np.ndarray | None = None) -> dict:
+        order = self.ranking(s) if order is None else order
         out = {"AP": average_precision_score(self.y, s), "AP_baseline": self.y.mean()}
         for b in BUDGETS:
             k = b * self.n_inv
@@ -392,7 +438,9 @@ class Evaluator:
         out["recall_strict_top2x"], out["precision_min_strict_top2x"] = n / self.n_inv, n / k
         return out
 
-    def boot(self, s: np.ndarray, seed: int = 0) -> dict:
+    def boot(self, s: np.ndarray, order: np.ndarray | None = None, seed: int = 0) -> dict:
+        kept = np.zeros(len(s), bool)
+        kept[self.ranking(s) if order is None else order] = True
         rng = np.random.default_rng(seed)
         keys = ["AP"] + [f"{m}_top{b}x" for b in BUDGETS for m in ("recall", "precision_min")]
         res = {k: [] for k in keys}
@@ -407,7 +455,8 @@ class Evaluator:
             if y.sum() == 0 or n_inv == 0:
                 continue
             res["AP"].append(average_precision_score(y, sc))
-            order = np.argsort(-sc)
+            sel = np.flatnonzero(kept[idx])
+            order = sel[np.argsort(-sc[sel])]  # the kept list, in the resample
             for b in BUDGETS:
                 top = order[: b * n_inv]
                 hit = mid[top] >= 0
@@ -419,8 +468,9 @@ class Evaluator:
                 for k, v in res.items()}  # fmt: skip
 
     def row(self, s: np.ndarray, ci: bool = True) -> dict:
-        out = {k: round(v, 3) for k, v in self.point(s).items()}
-        return {**out, **self.boot(s)} if ci else out
+        order = self.ranking(s)
+        out = {k: round(v, 3) for k, v in self.point(s, order).items()}
+        return {**out, **self.boot(s, order)} if ci else out
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> str:
@@ -434,7 +484,7 @@ def wilson(k: int, n: int, z: float = 1.96) -> str:
 
 
 def found_top2x(c: pd.DataFrame, s: np.ndarray, rims: gpd.GeoDataFrame) -> tuple:
-    top = c.mapped_id.to_numpy()[np.argsort(-s)[: 2 * len(rims)]]
+    top = c.mapped_id.to_numpy()[nms_order(c.geometry.to_numpy(), s)[: 2 * len(rims)]]
     return rims.index.isin(pd.Series(top).dropna()), rims.index.isin(c.mapped_id.dropna())
 
 
@@ -500,7 +550,7 @@ def main() -> None:
         return s
 
     # ---- in-domain models, ablation, drop-one, CV design
-    for source in SOURCES:
+    for source in RUN:
         c, groups = features(source)
         c["block"] = block_id(c["cen_x"], c["cen_y"], BLOCK_M)
         data[source], oof[source] = (c, groups), {}
@@ -556,12 +606,12 @@ def main() -> None:
 
     # ---- best models: scored layers, size classes, field dolines
     best = {}
-    for source in ("uav", "public"):
+    for source in [x for x in ("uav", "public") if x in RUN]:
         c, _ = data[source]
         name = max(ABLATION[source], key=lambda n: average_precision_score(c.label, oof[source][n]))
         s = oof[source][name]
         best[source] = name
-        c["score"], c["rank"] = s, (-s).argsort().argsort() + 1
+        c["score"], c["rank"] = s, nms_rank(c.geometry.to_numpy(), s)
         hit, reach = found_top2x(c, s, rims)
         cls = pd.cut(diam, SIZE_BINS)
         for k, idx in rims.groupby(cls, observed=True).groups.items():
@@ -572,6 +622,15 @@ def main() -> None:
                               "reachable_ci": wilson(int(reach[m].sum()), n),
                               "recall_top2x": round(hit[m].mean(), 2),
                               "recall_top2x_ci": wilson(int(hit[m].sum()), n)})  # fmt: skip
+        cell = SOURCES[source]["cell"]
+        dpx = diam.to_numpy() / cell
+        for what, h in (("stage 1 (candidate)", reach), ("top 2x", hit)) if not PUBLIC else ():
+            est, txt = d50(dpx, h)  # with --public the sweep gives D50 (terrain + ortho)
+            d50_rows.append({"source": source, "cell_m": cell, "model": name, "found": what,
+                             "D50_px": round(est, 1), "D50_px_ci": txt,
+                             "D50_m": round(est * cell, 2),
+                             "share_found": round(float(h.mean()), 3),
+                             "D_px_range": f"{dpx.min():.1f}-{dpx.max():.1f}"})  # fmt: skip
         topg = c.nsmallest(2 * n_inv, "rank").geometry.buffer(1.0).union_all()
         n_f = int(field.geometry.within(topg).sum())
         log(f"{source} best = {name}; field dolines not in the inventory in top 2x: "
@@ -585,67 +644,72 @@ def main() -> None:
         out = gpd.GeoDataFrame(out, geometry="geometry", crs=CRS)
         out.to_file(DET / f"scored_{source}.gpkg", layer="scored", driver="GPKG")
 
-    # ---- transfer: train on UAV (1 m or 20 cm), score the public candidates
-    pub, pub_groups = data["public"]
-    for train in ("lidar_1m", "uav"):
-        c_tr, g_tr = data[train]
-        alias = ALIAS.get(train, {})
-        g_tr = {alias.get(k, k): v for k, v in g_tr.items()}
-        g_te = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
+    if PUBLIC:
+        # ---- transfer: train on UAV (1 m or 20 cm), score the public candidates
+        pub, pub_groups = data["public"]
+        for train in ("lidar_1m", "uav"):
+            c_tr, g_tr = data[train]
+            alias = ALIAS.get(train, {})
+            g_tr = {alias.get(k, k): v for k, v in g_tr.items()}
+            g_te = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
+            for name, gs in SWEEP_CONFIGS.items():
+                s = transfer_scores(c_tr, pub, [f for g in gs for f in g_tr[g]],
+                                    [f for g in gs for f in g_te[g]])  # fmt: skip
+                oof["public"][f"transfer {train} {name}"] = s
+                r = ev["public"].row(s)
+                tr_rows.append({"train": train, "test": "public", "features": name, **r})
+                log(f"transfer {train} -> public, {name}: AP {r['AP']:.3f} "
+                    f"recall2x {r['recall_top2x']:.3f}")  # fmt: skip
+        # in-domain on public with the same block folds, for a fair comparison
+        g_pub = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
         for name, gs in SWEEP_CONFIGS.items():
-            s = transfer_scores(c_tr, pub, [f for g in gs for f in g_tr[g]],
-                                [f for g in gs for f in g_te[g]])  # fmt: skip
-            oof["public"][f"transfer {train} {name}"] = s
+            cols = [f for g in gs for f in g_pub[g]]
+            s = transfer_scores(pub, pub, cols, cols)
             r = ev["public"].row(s)
-            tr_rows.append({"train": train, "test": "public", "features": name, **r})
-            log(f"transfer {train} -> public, {name}: AP {r['AP']:.3f} "
-                f"recall2x {r['recall_top2x']:.3f}")  # fmt: skip
-    # in-domain on public with the same block folds, for a fair comparison
-    g_pub = {ALIAS["public"].get(k, k): v for k, v in pub_groups.items()}
-    for name, gs in SWEEP_CONFIGS.items():
-        cols = [f for g in gs for f in g_pub[g]]
-        s = transfer_scores(pub, pub, cols, cols)
-        r = ev["public"].row(s)
-        tr_rows.append({"train": "public (same folds)", "test": "public", "features": name, **r})
+            tr_rows.append(
+                {"train": "public (same folds)", "test": "public", "features": name, **r}
+            )
 
-    # ---- resolution sweep: same configs on every source, D50 in pixels
-    for source in SWEEP:
-        c, groups = data[source]
-        alias = ALIAS.get(source, {})
-        cell = SOURCES[source]["cell"]
-        for name, gs in SWEEP_CONFIGS.items():
-            real = [next((k for k, v in alias.items() if v == g), g) for g in gs]
-            key = next((n for n, x in ABLATION.get(source, {}).items() if x == real), name)
-            s = oof[source].get(key)
-            if s is None:
-                s = run(source, key, real, c.block.to_numpy())
-            r = next(x for x in rows if x["source"] == source and x["features"] == key)
-            sweep_rows.append({"source": source, "cell_m": cell, "features": name,
-                               "candidates": len(c), "reachable": round(
-                                   c.mapped_id.nunique() / n_inv, 3),
-                               **{k: r[k] for k in r if k not in ("source", "features",
-                                                                  "n_features")}})  # fmt: skip
-            if name == "terrain + ortho":
-                hit, reach = found_top2x(c, s, rims)
-                dpx = diam.to_numpy() / cell
-                for what, h in (("stage 1 (candidate)", reach), ("top 2x", hit)):
-                    est, txt = d50(dpx, h)
-                    d50_rows.append({"source": source, "cell_m": cell, "found": what,
-                                     "D50_px": round(est, 1), "D50_px_ci": txt,
-                                     "D50_m": round(est * cell, 2),
-                                     "share_found": round(float(h.mean()), 3),
-                                     "D_px_range": f"{dpx.min():.1f}-{dpx.max():.1f}"})  # fmt: skip
-                sweep_rows[-1]["_hit"] = hit
-    log("sweep done")
+        # ---- resolution sweep: same configs on every source, D50 in pixels
+        for source in SWEEP:
+            c, groups = data[source]
+            alias = ALIAS.get(source, {})
+            cell = SOURCES[source]["cell"]
+            for name, gs in SWEEP_CONFIGS.items():
+                real = [next((k for k, v in alias.items() if v == g), g) for g in gs]
+                key = next((n for n, x in ABLATION.get(source, {}).items() if x == real), name)
+                s = oof[source].get(key)
+                if s is None:
+                    s = run(source, key, real, c.block.to_numpy())
+                r = next(x for x in rows if x["source"] == source and x["features"] == key)
+                sweep_rows.append({"source": source, "cell_m": cell, "features": name,
+                                   "candidates": len(c), "reachable": round(
+                                       c.mapped_id.nunique() / n_inv, 3),
+                                   **{k: r[k] for k in r if k not in ("source", "features",
+                                                                      "n_features")}})  # fmt: skip
+                if name == "terrain + ortho":
+                    hit, reach = found_top2x(c, s, rims)
+                    dpx = diam.to_numpy() / cell
+                    for what, h in (("stage 1 (candidate)", reach), ("top 2x", hit)):
+                        est, txt = d50(dpx, h)
+                        d50_rows.append({"source": source, "cell_m": cell, "found": what,
+                                         "D50_px": round(est, 1), "D50_px_ci": txt,
+                                         "D50_m": round(est * cell, 2),
+                                         "share_found": round(float(h.mean()), 3),
+                                         "D_px_range": f"{dpx.min():.1f}-"
+                                                       f"{dpx.max():.1f}"})  # fmt: skip
+                    sweep_rows[-1]["_hit"] = hit
+        log("sweep done")
 
     pd.DataFrame(rows).to_csv(DET / "ablation.csv", index=False)
     pd.DataFrame(drop_rows).to_csv(DET / "dropone.csv", index=False)
     pd.DataFrame(cv_rows).to_csv(DET / "cv_design.csv", index=False)
-    pd.DataFrame(tr_rows).to_csv(DET / "transfer.csv", index=False)
     pd.DataFrame(size_rows).to_csv(DET / "recall_by_size.csv", index=False)
     pd.DataFrame(d50_rows).to_csv(DET / "d50.csv", index=False)
     sw = pd.DataFrame(sweep_rows)
-    sw.drop(columns="_hit").to_csv(DET / "sweep.csv", index=False)
+    if PUBLIC:
+        pd.DataFrame(tr_rows).to_csv(DET / "transfer.csv", index=False)
+        sw.drop(columns="_hit").to_csv(DET / "sweep.csv", index=False)
     for source, d in oof.items():
         pd.DataFrame(d).round(4).to_csv(DET / f"oof_scores_{source}.csv", index=False)
     for t in (rows, drop_rows, cv_rows, tr_rows, size_rows, d50_rows):
@@ -660,10 +724,10 @@ def figures(data, oof, best, sw, diam, n_inv) -> None:
                          "axes.grid": True, "grid.color": "#e6e6e6", "font.size": 9})  # fmt: skip
     # recall / precision_min vs candidates reviewed, best models
     fig, axs = plt.subplots(1, 2, figsize=(11, 4.2))
-    for source in ("uav", "public"):
+    for source in best:
         c, _ = data[source]
         s = oof[source][best[source]]
-        order = np.argsort(-s)
+        order = nms_order(c.geometry.to_numpy(), s)
         k = np.unique(np.geomspace(1, len(order), 300).astype(int))
         mid = c.mapped_id.to_numpy()[order]
         uniq = [pd.Series(mid[:i]).nunique() for i in k]
@@ -673,7 +737,7 @@ def figures(data, oof, best, sw, diam, n_inv) -> None:
         axs[1].plot(k, lab[k - 1] / k, color=COLORS[source], lw=2, label=source)
     for ax in axs:
         ax.set_xscale("log")
-        ax.set_xlabel("candidates reviewed (by score)")
+        ax.set_xlabel("candidates reviewed (by score, after NMS)")
         for b in BUDGETS:
             ax.axvline(b * n_inv, color="#999999", lw=0.6)
     axs[0].set_ylabel(f"share of the {n_inv} mapped dolines found")
@@ -683,6 +747,8 @@ def figures(data, oof, best, sw, diam, n_inv) -> None:
     fig.savefig(DET / "detection_model.png", dpi=150)
     plt.close(fig)
 
+    if not PUBLIC:
+        return
     # sweep: AP and recall (top 2x) vs cell size; detection vs diameter in pixels
     fig, axs = plt.subplots(1, 3, figsize=(14, 4.2))
     t = sw[sw.features == "terrain + ortho"]

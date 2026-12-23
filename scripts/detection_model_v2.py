@@ -29,7 +29,8 @@ Evaluation also on the blind check (2026-12-22): how many candidates judged
 "no hollow" (ground between bedrock ribs, mini valleys) each model still ranks
 in its top 2x; matched to the candidates by outline (IoU >= 0.5). They keep
 label 0 like every unlabelled candidate (no extra weight from n = 38).
-Paired block bootstrap of the differences between feature sets.
+Paired block bootstrap of the differences between feature sets. Ranking after
+non-maximum suppression (detection_model.nms_order), for every candidate set.
 
 Candidates: v1 (candidates_uav.gpkg) and v2 (candidates_uav_v2.gpkg: bowl seeds,
 nested hollows kept, a candidate inside a rim counts). Models, CV, bootstrap as
@@ -51,6 +52,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
+import shapely
 from affine import Affine
 from rasterio.features import geometry_mask
 from rasterio.windows import from_bounds
@@ -218,9 +220,7 @@ def features_v2(name: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     hit = dm.cached(cache, cand)
     if hit is not None:
         return hit
-    if name == "uav":
-        c, groups = dm.features("uav")
-    else:  # same v1 feature code on the v2 candidates
+    if True:  # v1 feature code on every candidate set
         c = gpd.read_file(cand, layer="candidates")
         c["elongation"] = [dm.elongation(g) for g in c.geometry]
         groups, parts = {"shape": dm.SHAPE}, []
@@ -306,6 +306,28 @@ def add_glacio(name: str, c: pd.DataFrame, groups: dict) -> pd.DataFrame:
     return pd.concat([c.drop(columns=f.columns, errors="ignore"), f.set_index(c.index)], axis=1)
 
 
+def blind_spots() -> gpd.GeoDataFrame:
+    chk = gpd.read_file(MANUAL / "detection_blind_check.gpkg", layer="check").to_crs(dm.CRS)
+    return chk[chk.verdict.notna()].reset_index(drop=True)
+
+
+def blind_top2x(chk: gpd.GeoDataFrame, geom: np.ndarray, order: np.ndarray, n_inv: int) -> dict:
+    """Blind-check spots in the top 2x of the kept list: a spot counts if a top
+    candidate overlaps its outline by >= NMS_SHARE of the smaller area (by spot,
+    so NMS keeping another outline of the same place still counts)."""
+    top = geom[order[: 2 * n_inv]]
+    tree = shapely.STRtree(top)
+    out = {}
+    for v in ("no_hollow", "other_hollow"):
+        n = 0
+        for g in chk.geometry[chk.verdict == v]:
+            nb = tree.query(g, predicate="intersects")
+            inter = shapely.area(shapely.intersection(top[nb], g))
+            n += bool((inter >= dm.NMS_SHARE * np.minimum(shapely.area(top[nb]), g.area)).any())
+        out[f"{v}_in_top2x"] = f"{n}/{int((chk.verdict == v).sum())}"
+    return out
+
+
 def blind_index(c: pd.DataFrame) -> pd.Series:
     """Blind-check verdict per candidate position (outline IoU >= 0.5, best match)."""
     chk = gpd.read_file(MANUAL / "detection_blind_check.gpkg", layer="check").to_crs(dm.CRS)
@@ -321,17 +343,10 @@ def blind_index(c: pd.DataFrame) -> pd.Series:
     return pd.Series({pos: chk.verdict[i] for i, (pos, _) in best.items()}, dtype=object)
 
 
-def blind_top2x(verdict: pd.Series, s: np.ndarray, n_inv: int) -> dict:
-    top = set(np.argsort(-s)[: 2 * n_inv])
-    out = {}
-    for v in ("no_hollow", "other_hollow"):
-        pos = verdict.index[verdict == v]
-        out[f"{v}_in_top2x"] = f"{sum(p in top for p in pos)}/{len(pos)}"
-    return out
-
-
 def paired(ev: dm.Evaluator, sa: np.ndarray, sb: np.ndarray, n_boot: int = 1000) -> dict:
     """Block bootstrap of b minus a (AP, recall top 2x / 5x), same draws for both."""
+    ka, kb = np.zeros(len(sa), bool), np.zeros(len(sb), bool)
+    ka[ev.ranking(sa)], kb[ev.ranking(sb)] = True, True
     rng = np.random.default_rng(0)
     nb = len(ev.blocks)
     res = {"AP": [], "recall_top2x": [], "recall_top5x": []}
@@ -345,8 +360,9 @@ def paired(ev: dm.Evaluator, sa: np.ndarray, sb: np.ndarray, n_boot: int = 1000)
         if y.sum() == 0:
             continue
         d = []
-        for sc in (sa[idx], sb[idx]):
-            o = np.argsort(-sc)
+        for sc, kept in ((sa[idx], ka[idx]), (sb[idx], kb[idx])):
+            sel = np.flatnonzero(kept)
+            o = sel[np.argsort(-sc[sel])]  # kept list (NMS), in the resample
             r = [average_precision_score(y, sc)]
             for m in (2, 5):
                 t = o[: m * n]
@@ -389,7 +405,7 @@ def main() -> None:
     for name in SETS:
         c, groups = features_v2(name)
         c = add_glacio(name, c.reset_index(drop=True), groups)
-        verdict = blind_index(c)
+        chk = blind_spots()
         blocks = dm.block_id(c["cen_x"], c["cen_y"], dm.BLOCK_M)
         evs = {"label rule v1+part" if name != "uav" else "label rule v1": dm.Evaluator(c, rims)}
         if name != "uav":
@@ -409,7 +425,8 @@ def main() -> None:
                                  c.mapped_id.nunique() / n_inv if "part" in rule or name == "uav"
                                  else c.mapped_id_v1.nunique() / n_inv, 3),
                              "n_features": len(cols), **r,
-                             **blind_top2x(verdict, s, n_inv)})  # fmt: skip
+                             **blind_top2x(chk, c.geometry.to_numpy(), ev.ranking(s),
+                                           n_inv)})  # fmt: skip
             log(f"  {cfg:34s} AP {r['AP']:.3f}  recall2x {rows[-1]['recall_top2x']:.3f} "
                 f"[{rows[-1]['recall_top2x_ci']}] ({rows[-1]['rule']})")  # fmt: skip
         full = ABLATION["all"]
@@ -420,7 +437,7 @@ def main() -> None:
                                   **paired(ev, oof[name][a], oof[name][b])})  # fmt: skip
         log(f"  paired bootstrap done for {name}")
         base = ev.point(oof[name]["all"])
-        for g in full if name == "uav_v2" else []:
+        for g in full if name == "uav_v3" else []:
             cols = [f for x in full if x != g for f in groups[x]]
             p = ev.point(dm.oof_scores(dm.matrix(c, cols), c.label.to_numpy(), blocks))
             drop_rows.append({"candidates": name, "dropped": g, "AP": round(p["AP"], 3),
@@ -439,7 +456,7 @@ def main() -> None:
             out = c[["walls", "depth_m", "closed_m", "roundness", "area_m2", "mapped_id",
                      "mapped_id_v1", "seed_type", "label", "geometry"]].copy()  # fmt: skip
             out["score"] = s.round(3)
-            out["rank"] = (-s).argsort().argsort() + 1
+            out["rank"] = dm.nms_rank(c.geometry.to_numpy(), s)
             gpd.GeoDataFrame(out, geometry="geometry", crs=dm.CRS).to_file(
                 DET / f"scored_{name}.gpkg", layer="scored", driver="GPKG"
             )

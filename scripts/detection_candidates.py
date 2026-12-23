@@ -21,6 +21,10 @@ Version 2 (--v2, 2026-12-21, from the failure analysis):
   the old match is kept as mapped_id_v1
 Output: candidates_<source>_v2.gpkg (also seed_type).
 
+Re-matching (--rematch, 2026-12-23): after the inventory changes, the stored
+candidates are matched to the current rims again; the hollows themselves do not
+depend on the labels, so they are not regenerated (e.g. ... uav --v2 --rematch).
+
 Resolution sweep (lidar_0.5m, lidar_1m, lidar_2m): the LiDAR DSM block-averaged
 to that cell size and bilinearly resampled back to the 20 cm grid, the same way
 the DGM1 reached it. Same sensor and date as "uav", same cell size as "public":
@@ -209,6 +213,15 @@ def main(source: str, v2: bool = False) -> None:
     print(f"{source}: {len(s)} seeds, {len(found)} outlines, {n_hollows} hollows, "
           f"{n_hollows - len(c)} dropped at a data gap -> {len(c)} candidates")  # fmt: skip
 
+    write(match_all(c, v2), source, v2)
+
+
+def out_path(source: str, v2: bool):
+    return OUT / f"candidates_{source}{'_v2' if v2 else ''}.gpkg"
+
+
+def match_all(c: gpd.GeoDataFrame, v2: bool) -> gpd.GeoDataFrame:
+    """mapped_id (and for v2 mapped_id_v1) from the current Aug 2025 inventory."""
     pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(CRS).set_index("id").geometry
     rims = gpd.read_file(MANUAL / "sinkhole_polygons.gpkg", layer="sinkholes").to_crs(CRS)
     rims = rims[(rims.epoch == EPOCH) & (rims.sub_pit != "yes") & rims.id.isin(pts.index)]
@@ -222,13 +235,27 @@ def main(source: str, v2: bool = False) -> None:
         c["mapped_id"] = dc.match_mapped(c, rims, pts)
     print(f"  candidates on a mapped doline: {c.mapped_id.notna().sum()}, "
           f"dolines caught: {c.mapped_id.nunique()}/{len(rims)}")  # fmt: skip
+    return c
+
+
+def write(c: gpd.GeoDataFrame, source: str, v2: bool) -> None:
     cols = ["walls", "depth_m", "closed_m", "roundness", "area_m2", "mapped_id"]
     cols += ["mapped_id_v1", "seed_type"] if v2 else []
     c[cols + ["seed_x", "seed_y", "geometry"]].round(3).to_file(
-        OUT / f"candidates_{source}{'_v2' if v2 else ''}.gpkg", layer="candidates", driver="GPKG"
+        out_path(source, v2), layer="candidates", driver="GPKG"
     )
+
+
+def rematch(source: str, v2: bool) -> None:
+    c = gpd.read_file(out_path(source, v2), layer="candidates")
+    before = c.mapped_id.nunique()
+    c = match_all(c.drop(columns=["mapped_id", "mapped_id_v1"], errors="ignore"), v2)
+    print(f"{source}{' v2' if v2 else ''}: {len(c)} candidates, dolines caught {before} -> "
+          f"{c.mapped_id.nunique()}")  # fmt: skip
+    write(c, source, v2)
 
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    main(args[0] if args else "uav", v2="--v2" in sys.argv)
+    run = rematch if "--rematch" in sys.argv else main
+    run(args[0] if args else "uav", v2="--v2" in sys.argv)

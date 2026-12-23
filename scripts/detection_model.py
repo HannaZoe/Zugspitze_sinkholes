@@ -59,6 +59,7 @@ import geopandas as gpd
 import matplotlib
 import numpy as np
 import pandas as pd
+import pyogrio
 import rasterio
 from affine import Affine
 from rasterio.features import geometry_mask
@@ -236,12 +237,37 @@ def block_id(x: np.ndarray, y: np.ndarray, size: float) -> np.ndarray:
             + np.floor(y / size).astype(int).astype(str))  # fmt: skip
 
 
+def cached(cache, cand):
+    """The cached (frame, groups) if the candidates are the same hollows, else None.
+
+    Re-matching (detection_candidates.py --rematch) rewrites only mapped_id
+    (and mapped_id_v1); then the features stay valid and the labels are taken
+    from the candidate file again.
+    """
+    if not cache.exists():
+        return None
+    c, groups = pd.read_pickle(cache)
+    if cache.stat().st_mtime > cand.stat().st_mtime:
+        return c, groups
+    a = pyogrio.read_dataframe(cand, layer="candidates", read_geometry=False)
+    same = len(a) == len(c) and np.allclose(a.seed_x, c.seed_x) and np.allclose(a.seed_y, c.seed_y)
+    if not same:
+        return None
+    for k in ("mapped_id", "mapped_id_v1"):
+        if k in a:
+            c[k] = a[k].to_numpy()
+    c["label"] = c.mapped_id.notna().astype(int)
+    pd.to_pickle((c, groups), cache)
+    return c, groups
+
+
 def features(source: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     """Candidates with all feature groups; cached until the candidates change."""
     cand = DET / f"candidates_{source}.gpkg"
     cache = CACHE / f"features_{source}.pkl"
-    if cache.exists() and cache.stat().st_mtime > cand.stat().st_mtime:
-        return pd.read_pickle(cache)
+    hit = cached(cache, cand)
+    if hit is not None:
+        return hit
     c = gpd.read_file(cand, layer="candidates")
     c["elongation"] = [elongation(g) for g in c.geometry]
     groups = {"shape": SHAPE}

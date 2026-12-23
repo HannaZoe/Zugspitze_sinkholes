@@ -19,6 +19,17 @@ forms that go down, the surface runs fairly smooth up to an edge and then drops)
 - neighbours (from the candidates, no labels): hollows >= 0.5 m deep within 20 m
   and 50 m, distance to the nearest one
 - slope-relative depth: depth / (diameter x tan regional slope)
+- glacio (2026-12-23, from detection_glaciokarst_tests.py; used as features, not
+  as filters, because in the glaciokarst the classic filters also hit mapped
+  dolines): share of the depth that survives when ridges thinner than 1 m / 2 m
+  are removed (grey opening, refill; Sink_Scout's thin-dam test), angle of the
+  long axis to the regional fall line
+
+Evaluation also on the blind check (2026-12-22): how many candidates judged
+"no hollow" (ground between bedrock ribs, mini valleys) each model still ranks
+in its top 2x; matched to the candidates by outline (IoU >= 0.5). They keep
+label 0 like every unlabelled candidate (no extra weight from n = 38).
+Paired block bootstrap of the differences between feature sets.
 
 Candidates: v1 (candidates_uav.gpkg) and v2 (candidates_uav_v2.gpkg: bowl seeds,
 nested hollows kept, a candidate inside a rim counts). Models, CV, bootstrap as
@@ -26,7 +37,7 @@ detection_model.py; positive-unlabelled metrics (recall of the mapped dolines,
 precision_min). v2 candidates are also scored with the v1 matching rule.
 
 Outputs (Master_Thesis/data/processed/detection/): v2_ablation.csv,
-v2_dropone.csv, v2_failures.csv, oof_scores_v2_<set>.csv, scored_uav_v2.gpkg
+v2_dropone.csv, v2_failures.csv, v2_paired.csv, oof_scores_v2_<set>.csv, scored_uav_v2.gpkg
 """
 
 import sys
@@ -36,9 +47,14 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
+from affine import Affine
+from rasterio.features import geometry_mask
+from rasterio.windows import from_bounds
 from scipy import ndimage
 from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
+from skimage.morphology import reconstruction
+from sklearn.metrics import average_precision_score
 
 from master_thesis.paths import MANUAL
 
@@ -59,6 +75,9 @@ ABLATION = {
     "v1 + centre": GROUPS_V1 + ["centre"],
     "v1 + neighbours": GROUPS_V1 + ["neigh"],
     "v1 + form + centre + neighbours": GROUPS_V1 + ["form", "centre", "neigh"],
+    "v1 + glacio": GROUPS_V1 + ["glacio"],
+    "v1 + form + centre + glacio": GROUPS_V1 + ["form", "centre", "glacio"],
+    "all": GROUPS_V1 + ["form", "centre", "neigh", "glacio"],
     "form + centre + neighbours + shape": ["shape", "form", "centre", "neigh"],
 }
 
@@ -188,8 +207,9 @@ def neighbour_features(c: gpd.GeoDataFrame) -> pd.DataFrame:
 def features_v2(name: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     cand = DET / SETS[name]
     cache = dm.CACHE / f"features_v2_{name}.pkl"
-    if cache.exists() and cache.stat().st_mtime > cand.stat().st_mtime:
-        return pd.read_pickle(cache)
+    hit = dm.cached(cache, cand)
+    if hit is not None:
+        return hit
     if name == "uav":
         c, groups = dm.features("uav")
     else:  # same v1 feature code on the v2 candidates
@@ -223,6 +243,127 @@ def features_v2(name: str) -> tuple[gpd.GeoDataFrame, dict[str, list[str]]]:
     return c, groups
 
 
+def glacio_features(c: gpd.GeoDataFrame, path) -> pd.DataFrame:
+    """Thin-ridge depth share (1 m, 2 m) and long axis vs regional fall line."""
+    with rasterio.open(path) as src:
+        tf = src.transform
+        z = src.read(1, masked=True).astype("float32").filled(np.nan)
+    zr = ndimage.gaussian_filter(np.nan_to_num(z, nan=float(np.nanmedian(z))), 25 / RES / 4)
+    gy, gx = np.gradient(zr, RES)
+    del zr
+
+    def fill_depth(a):
+        seed = a.copy()
+        seed[1:-1, 1:-1] = a.max()
+        return reconstruction(seed, a, method="erosion") - a
+
+    rows = []
+    for g in c.geometry:
+        out = {"dam_frac_1m": np.nan, "dam_frac_2m": np.nan, "axis_vs_fall_deg": np.nan}
+        w = from_bounds(*g.buffer(8).bounds, tf).round_offsets().round_lengths()
+        r0, c0 = max(int(w.row_off), 0), max(int(w.col_off), 0)
+        a = z[r0 : int(w.row_off) + int(w.height), c0 : int(w.col_off) + int(w.width)]
+        if a.size and not np.isnan(a).all():
+            a = np.where(np.isfinite(a), a, np.nanmax(a)).astype("float64")
+            ins = ~geometry_mask([g], a.shape, tf * Affine.translation(c0, r0), all_touched=True)
+            d0 = fill_depth(a)[ins].max() if ins.any() else 0.0
+            for wm in (1.0, 2.0):
+                if d0 > 0.02:
+                    k = int(round(wm / RES)) + 1
+                    op = ndimage.grey_opening(a, size=(k, k))
+                    out[f"dam_frac_{wm:g}m"] = fill_depth(op)[ins].max() / d0
+        q = np.asarray(g.minimum_rotated_rectangle.exterior.coords)[:3]
+        e1, e2 = q[1] - q[0], q[2] - q[1]
+        ax = e1 if np.hypot(*e1) >= np.hypot(*e2) else e2
+        rc, cc = rasterio.transform.rowcol(tf, g.centroid.x, g.centroid.y)
+        if 0 <= rc < z.shape[0] and 0 <= cc < z.shape[1]:
+            fall = np.array([-gx[rc, cc], gy[rc, cc]])  # downslope in x/y (rows run south)
+            cos = abs(ax @ fall) / (np.hypot(*ax) * np.hypot(*fall) + 1e-12)
+            out["axis_vs_fall_deg"] = np.degrees(np.arccos(min(cos, 1.0)))
+        rows.append(out)
+    return pd.DataFrame(rows, index=c.index)
+
+
+def add_glacio(name: str, c: pd.DataFrame, groups: dict) -> pd.DataFrame:
+    """Glacio group, cached apart from the v2 features (same hollows = same values)."""
+    cache = dm.CACHE / f"features_glacio_{name}.pkl"
+    f = pd.read_pickle(cache) if cache.exists() else None
+    if f is None or len(f) != len(c) or not np.allclose(f.seed_x, c.seed_x):
+        g = gpd.GeoDataFrame(c, geometry="geometry", crs=dm.CRS)
+        f = glacio_features(g, dm.SOURCES["uav"]["dems"]["lidar"])
+        f["seed_x"] = c.seed_x.to_numpy()
+        pd.to_pickle(f, cache)
+    f = f.drop(columns="seed_x")
+    groups["glacio"] = list(f.columns)
+    return pd.concat([c.drop(columns=f.columns, errors="ignore"), f.set_index(c.index)], axis=1)
+
+
+def blind_index(c: pd.DataFrame) -> pd.Series:
+    """Blind-check verdict per candidate position (outline IoU >= 0.5, best match)."""
+    chk = gpd.read_file(MANUAL / "detection_blind_check.gpkg", layer="check").to_crs(dm.CRS)
+    chk = chk[chk.verdict.notna()].reset_index(drop=True)
+    cg = gpd.GeoDataFrame(geometry=c.geometry.to_numpy(), crs=dm.CRS)
+    j = gpd.sjoin(chk[["verdict", "geometry"]], cg, predicate="intersects")
+    best = {}
+    for i, row in j.iterrows():
+        a, b = chk.geometry[i], cg.geometry[row["index_right"]]
+        iou = a.intersection(b).area / a.union(b).area
+        if iou >= 0.5 and iou > best.get(i, (None, 0))[1]:
+            best[i] = (int(row["index_right"]), iou)
+    return pd.Series({pos: chk.verdict[i] for i, (pos, _) in best.items()}, dtype=object)
+
+
+def blind_top2x(verdict: pd.Series, s: np.ndarray, n_inv: int) -> dict:
+    top = set(np.argsort(-s)[: 2 * n_inv])
+    out = {}
+    for v in ("no_hollow", "other_hollow"):
+        pos = verdict.index[verdict == v]
+        out[f"{v}_in_top2x"] = f"{sum(p in top for p in pos)}/{len(pos)}"
+    return out
+
+
+def paired(ev: dm.Evaluator, sa: np.ndarray, sb: np.ndarray, n_boot: int = 1000) -> dict:
+    """Block bootstrap of b minus a (AP, recall top 2x / 5x), same draws for both."""
+    rng = np.random.default_rng(0)
+    nb = len(ev.blocks)
+    res = {"AP": [], "recall_top2x": [], "recall_top5x": []}
+    for _ in range(n_boot):
+        pick = rng.integers(0, nb, nb)
+        idx = np.concatenate([ev.cand_of[ev.blocks[p]] for p in pick])
+        cp = np.concatenate([np.full(len(ev.cand_of[ev.blocks[p]]), j)
+                             for j, p in enumerate(pick)])  # fmt: skip
+        n = int(ev.rims_in[pick].sum())
+        y, mid = ev.y[idx], ev.mid[idx]
+        if y.sum() == 0:
+            continue
+        d = []
+        for sc in (sa[idx], sb[idx]):
+            o = np.argsort(-sc)
+            r = [average_precision_score(y, sc)]
+            for m in (2, 5):
+                t = o[: m * n]
+                r.append(len(np.unique((cp[t] * 100000 + mid[t])[mid[t] >= 0])) / n)
+            d.append(r)
+        for i, k in enumerate(res):
+            res[k].append(d[1][i] - d[0][i])
+    out = {}
+    for k, x in res.items():
+        x = np.asarray(x)
+        out[k] = round(float(np.mean(x)), 3)
+        out[f"{k}_ci"] = f"{np.percentile(x, 2.5):+.3f} to {np.percentile(x, 97.5):+.3f}"
+        out[f"{k}_P_gt0"] = round(float(np.mean(x > 0)), 3)
+    return out
+
+
+PAIRS = [
+    ("uav", "v1 features", "v1 + form + centre + neighbours"),
+    ("uav", "v1 features", "v1 + glacio"),
+    ("uav", "v1 + form + centre + neighbours", "all"),
+    ("uav", "v1 features", "all"),
+    ("uav_v2", "v1 features", "all"),
+]
+
+
 def main() -> None:
     t0 = time.time()
     pts = gpd.read_file(MANUAL / "sinkhole_points.gpkg").to_crs(dm.CRS).set_index("id")
@@ -234,10 +375,11 @@ def main() -> None:
     def log(msg: str) -> None:
         print(f"[{(time.time() - t0) / 60:5.1f} min] {msg}", flush=True)
 
-    rows, drop_rows, fail_rows, oof = [], [], [], {}
+    rows, drop_rows, fail_rows, pair_rows, oof = [], [], [], [], {}
     for name in SETS:
         c, groups = features_v2(name)
-        c = c.reset_index(drop=True)
+        c = add_glacio(name, c.reset_index(drop=True), groups)
+        verdict = blind_index(c)
         blocks = dm.block_id(c["cen_x"], c["cen_y"], dm.BLOCK_M)
         evs = {"label rule v1+part" if name == "uav_v2" else "label rule v1": dm.Evaluator(c, rims)}
         if name == "uav_v2":
@@ -256,12 +398,18 @@ def main() -> None:
                              "n_candidates": len(c), "reachable": round(
                                  c.mapped_id.nunique() / n_inv if "part" in rule or name == "uav"
                                  else c.mapped_id_v1.nunique() / n_inv, 3),
-                             "n_features": len(cols), **r})  # fmt: skip
+                             "n_features": len(cols), **r,
+                             **blind_top2x(verdict, s, n_inv)})  # fmt: skip
             log(f"  {cfg:34s} AP {r['AP']:.3f}  recall2x {rows[-1]['recall_top2x']:.3f} "
                 f"[{rows[-1]['recall_top2x_ci']}] ({rows[-1]['rule']})")  # fmt: skip
-        full = ABLATION["v1 + form + centre + neighbours"]
+        full = ABLATION["all"]
         ev = next(iter(evs.values()))
-        base = ev.point(oof[name]["v1 + form + centre + neighbours"])
+        for n_, a, b in PAIRS:
+            if n_ == name:
+                pair_rows.append({"candidates": name, "a": a, "b": b,
+                                  **paired(ev, oof[name][a], oof[name][b])})  # fmt: skip
+        log(f"  paired bootstrap done for {name}")
+        base = ev.point(oof[name]["all"])
         for g in full if name == "uav_v2" else []:
             cols = [f for x in full if x != g for f in groups[x]]
             p = ev.point(dm.oof_scores(dm.matrix(c, cols), c.label.to_numpy(), blocks))
@@ -271,7 +419,7 @@ def main() -> None:
                                                          - p["recall_top2x"], 3)})  # fmt: skip
         log(f"  drop-one done for {name}")
         # failure classes of the full model
-        s = oof[name]["v1 + form + centre + neighbours"]
+        s = oof[name]["all"]
         hit, reach = dm.found_top2x(c, s, rims)
         fail_rows.append({"candidates": name, "found_top2x": int(hit.sum()),
                           "ranked_low": int((reach & ~hit).sum()),
@@ -288,8 +436,9 @@ def main() -> None:
     pd.DataFrame(rows).to_csv(DET / "v2_ablation.csv", index=False)
     pd.DataFrame(drop_rows).to_csv(DET / "v2_dropone.csv", index=False)
     pd.DataFrame(fail_rows).to_csv(DET / "v2_failures.csv", index=False)
+    pd.DataFrame(pair_rows).to_csv(DET / "v2_paired.csv", index=False)
     hide = ("AP_ci", "recall_top1x_ci", "precision_min_top1x_ci", "precision_min_top5x_ci")
-    for t in (rows, drop_rows, fail_rows):
+    for t in (rows, drop_rows, fail_rows, pair_rows):
         d = pd.DataFrame(t)
         print(d.drop(columns=[k for k in hide if k in d]).to_string(index=False))
     log("done")

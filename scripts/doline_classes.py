@@ -56,7 +56,7 @@ from scipy import stats
 from sklearn.metrics import adjusted_rand_score, cohen_kappa_score
 from sklearn.mixture import GaussianMixture
 
-from master_thesis.paths import FIGURES, MANUAL, PROCESSED
+from master_thesis.paths import FIELD_DATA, FIGURES, MANUAL, PROCESSED
 
 sys.path.insert(0, str(Path(__file__).parent))
 from detection_detectability import BRIDGED_M, RGB_EDGE  # noqa: E402
@@ -80,6 +80,7 @@ PROP = ("dish", "funnel", "steep funnel", "well")
 PROF = ("cone-like", "bowl-like", "cylinder-like")
 OUT = PROCESSED / "classes"
 CHECK = MANUAL / "doline_classes_check.gpkg"
+FIELD_MAX_M = 5.0  # field point to rim outline
 BLUE, ORANGE, AQUA, GREY, TEXT, TEXT2 = (
     "#257de0",
     "#f47230",
@@ -209,6 +210,19 @@ def check_layer(d: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     ck.insert(1, "check_reason", [r[1] for r in rows])
     ck["verdict"] = ""
     return ck
+
+
+def field_check(d: gpd.GeoDataFrame) -> pd.DataFrame:
+    """Tape / pole / rock-drop dimensions from the Aug 2026 field notes vs the LiDAR."""
+    a = gpd.read_file(FIELD_DATA / "fieldwork_annotations.gpkg").to_crs(CRS)
+    a = a[a.depth_m.notna() & a.geometry.is_valid & ~a.geometry.is_empty]
+    j = gpd.sjoin_nearest(a, d[["id", "geometry"]], max_distance=FIELD_MAX_M, distance_col="dist")
+    j["D_field"] = np.sqrt(j.width_m * j.length_m.fillna(j.width_m))
+    f = j.groupby("id").agg(depth_field=("depth_m", "median"), D_field=("D_field", "median"))
+    f = f.join(d.set_index("id")[["max_depth_m", "prof_closure_m", "diam_m", "prop", "type"]])
+    f["dD_field"] = f.depth_field / f.D_field
+    f["prop_field"] = proportion(f.dD_field)
+    return f
 
 
 def figure(d: gpd.GeoDataFrame) -> None:
@@ -368,6 +382,34 @@ def main() -> None:
     print(f"regional slope across proportion classes: Kruskal-Wallis p {kw.pvalue:.3f}")
     kw = stats.kruskal(*[g.diam_m for _, g in s.groupby("prop", observed=True)])
     print(f"diameter across proportion classes: Kruskal-Wallis p {kw.pvalue:.3f}")
+
+    f = field_check(d)
+    nc = f[f.type != "cave"]
+    print(f"\nfield check: {len(f)} dolines with a field depth ({(f.type == 'cave').sum()} caves)")
+    for col, ref in (("depth_field", "max_depth_m"), ("depth_field", "prof_closure_m")):
+        r = stats.spearmanr(nc[col], nc[ref])
+        print(
+            f"  {col} vs {ref} (no caves, n {len(nc)}): rho {r.statistic:.2f}, "
+            f"median ratio {np.nanmedian(nc[col] / nc[ref]):.2f}"
+        )
+    m = nc.dropna(subset=["D_field"])
+    r = stats.spearmanr(m.D_field, m.diam_m)
+    print(
+        f"  D_field vs diam_m (n {len(m)}): rho {r.statistic:.2f}, "
+        f"median ratio {np.nanmedian(m.D_field / m.diam_m):.2f}"
+    )
+    print("  class LiDAR (rows) vs field (columns), no caves:")
+    print(pd.crosstab(m.prop, m.prop_field).to_string())
+    print(
+        "  caves:\n"
+        + f.loc[
+            f.type == "cave",
+            ["depth_field", "D_field", "dD_field", "max_depth_m", "prop", "prop_field"],
+        ]
+        .round(2)
+        .to_string()
+    )
+    f.round(3).to_csv(FIGURES / f"doline_classes_{TAG}_field.csv")
 
     OUT.mkdir(parents=True, exist_ok=True)
     cols = [

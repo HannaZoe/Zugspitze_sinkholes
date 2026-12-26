@@ -34,11 +34,13 @@ lithology (dGK25), DBSCAN group membership (doline_distribution.py), regional
 slope, size. Depth of bridged shafts and cave entrances is a lower bound
 (flagged, not reclassified).
 
-Hand check: layer "check" lists the three most typical rims per class and all
-rims near a boundary, with an empty verdict field (QGIS).
+Hand check: data/manual/doline_classes_check.gpkg lists the three most typical
+rims per proportion x cross-section cell, the central-pit and the compound rims,
+with an empty verdict field (QGIS). Written only if it does not exist yet, so
+a rerun never overwrites verdicts.
 
 Outputs: Master_Thesis/data/processed/classes/doline_classes_20250820.gpkg
-(rims, check), outputs/figures/doline_classes_20250820{.csv,_summary.csv,.png}
+(rims), outputs/figures/doline_classes_20250820{.csv,_summary.csv,.png}
 
     uv run python scripts/doline_classes.py
 """
@@ -54,7 +56,7 @@ from scipy import stats
 from sklearn.metrics import adjusted_rand_score, cohen_kappa_score
 from sklearn.mixture import GaussianMixture
 
-from master_thesis.paths import FIGURES, PROCESSED
+from master_thesis.paths import FIGURES, MANUAL, PROCESSED
 
 sys.path.insert(0, str(Path(__file__).parent))
 from detection_detectability import BRIDGED_M, RGB_EDGE  # noqa: E402
@@ -77,6 +79,7 @@ NEAR = 1.15  # within 15 % of a boundary
 PROP = ("dish", "funnel", "steep funnel", "well")
 PROF = ("cone-like", "bowl-like", "cylinder-like")
 OUT = PROCESSED / "classes"
+CHECK = MANUAL / "doline_classes_check.gpkg"
 BLUE, ORANGE, AQUA, GREY, TEXT, TEXT2 = (
     "#257de0",
     "#f47230",
@@ -394,9 +397,12 @@ def main() -> None:
     for c in ("prop", "prof"):
         g[c] = g[c].astype(str)
     g.to_file(OUT / f"doline_classes_{TAG}.gpkg", layer="rims", driver="GPKG")
-    ck = check_layer(d)
-    ck.to_file(OUT / f"doline_classes_{TAG}.gpkg", layer="check", driver="GPKG")
-    print(f"\nhand-check layer: {len(ck)} rims")
+    if CHECK.exists():
+        print(f"\n{CHECK.name} exists, left untouched (verdicts)")
+    else:
+        ck = check_layer(d)
+        ck.to_file(CHECK, layer="check", driver="GPKG")
+        print(f"\nhand-check layer: {len(ck)} rims -> {CHECK.name}")
     g.drop(columns="geometry").to_csv(FIGURES / f"doline_classes_{TAG}.csv", index=False)
     summ = st.reset_index().assign(section="setting")
     sens_out = sens.assign(section="sensitivity")

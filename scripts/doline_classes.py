@@ -34,13 +34,17 @@ lithology (dGK25), DBSCAN group membership (doline_distribution.py), regional
 slope, size. Depth of bridged shafts and cave entrances is a lower bound
 (flagged, not reclassified).
 
+Field check: depth and widths from the Aug 2026 field notes (pole, tape, rock
+drop or by eye; fieldwork_annotations.gpkg), matched to the nearest rim within
+FIELD_MAX_M, against the LiDAR depth, diameter and class.
+
 Hand check: data/manual/doline_classes_check.gpkg lists the three most typical
 rims per proportion x cross-section cell, the central-pit and the compound rims,
 with an empty verdict field (QGIS). Written only if it does not exist yet, so
 a rerun never overwrites verdicts.
 
 Outputs: Master_Thesis/data/processed/classes/doline_classes_20250820.gpkg
-(rims), outputs/figures/doline_classes_20250820{.csv,_summary.csv,.png}
+(rims), outputs/figures/doline_classes_20250820{.csv,_summary.csv,_field.csv,.png}
 
     uv run python scripts/doline_classes.py
 """

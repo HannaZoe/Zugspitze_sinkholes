@@ -115,7 +115,7 @@ def load() -> gpd.GeoDataFrame:
     d["compound"] = d.multi == "yes"
     sfm_minus_lidar = d.rgbdsm_depth_below_ring - d.lidar_depth_below_ring
     d["depth_lower_bound"] = ((sfm_minus_lidar > BRIDGED_M) & ~d.id.isin(RGB_EDGE)) | (
-        d.type == "cave"
+        d["type"] == "cave"  # d.type would be the geometry type
     )
     d["cls"] = np.where(d.compound, "compound", d.prop.astype(str))
     d["label"] = [

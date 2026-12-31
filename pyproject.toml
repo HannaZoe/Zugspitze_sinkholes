@@ -18,6 +18,7 @@ dependencies = [
     "numpy>=2.5.2",
     "open3d>=0.19.0",
     "pandas>=2.2,<3",
+    "powerlaw>=2.0.0",
     "pyproj>=3.7.2",
     "rasterio>=1.5.1",
     "scikit-image>=0.26.0",
